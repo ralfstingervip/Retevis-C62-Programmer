@@ -89,7 +89,11 @@ implements `ui(&mut self, ui, frame)` and `logic(&mut self, ctx, frame)`; panels
 - The app transmits on amateur bands only when the user presses a send button; the
   callsign is the user's. No automatic internet-to-RF gating.
 - Agents and tests never open a serial port, never flash, never log in to APRS-IS.
-  Hardware steps are done by the owner.
+  Hardware steps are done by the owner, unless the owner asks for a hardware test
+  in that session (as on 2026-12-13). Then: transmit, by radio or HackRF, only on
+  439.125 MHz, and on 145.175 MHz for APRS; radio at 1 W; HackRF rules in the
+  reference project's `hackrf_bench\README.md`. Tests that open the port are
+  temporary and are removed afterwards.
 
 ## Working rules
 

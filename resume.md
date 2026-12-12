@@ -17,7 +17,8 @@ GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's
 | PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** |
 | APRS over RF (RX and TX) | `src/aprs.rs` | **tested on the radio with the HackRF** |
 | APRS-IS login and gating | `src/aprs.rs` | written, NOT tested on the network |
-| Flash & Backup + GitHub download | `src/burn.rs`, `src/flash.rs` | written, NOT tested on hardware (needs burn mode) |
+| Full backup (burn mode) + GitHub download | `src/burn.rs`, `src/flash.rs` | **tested on the radio** |
+| Flashing, restore, 64 KB backups | `src/burn.rs`, `src/flash.rs` | written, NOT tested on hardware |
 
 ### What session 3 found on the radio
 
@@ -42,6 +43,11 @@ GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's
   `CONFIRM` is now 5 s (was 3 s: one late info packet would have sent a long frame twice).
 - **Interlocks** hold: APRS mode off, position 0,0, bad callsign, over-long frame are
   refused before anything reaches the radio.
+- **Full backup** in burn mode: synced at once (DTR / RTS on is right), 4 MB read in
+  11.5 min, MD5 equal to the radio's. The file's firmware and DSP images match the
+  manifest MD5s and its calibration equals the owner's backup of 2026-12-07. Nothing was
+  written to the radio. The job does not reset the radio: it stays in burn mode (dark)
+  until it is switched off and on.
 - To drive the window from a script, use Windows UI Automation (egui's accessibility:
   Invoke / Toggle by button name). Posted mouse messages do nothing.
 
@@ -76,12 +82,9 @@ GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's
 
 ## Hardware steps still open
 
-1. **Flash & Backup -> Full backup (4 MB)** in burn mode. Copy the file somewhere safe.
-   If the radio does not sync, suspect DTR/RTS first: `burn.rs` `Burner::connect`
-   sets both on (as Chrome's Web Serial is believed to; not confirmed). Each job
-   starts with a 1.5 s listen (`refuse_normal_mode`); a radio in burn mode must stay
-   silent through it.
-2. **Flash**, only once the backup from step 1 is verified.
+1. **Flash** (Download & flash, flash a file) and **restore**: every write path. A
+   verified full backup exists (`backups/`, 2026-12-12 UTC); keep a copy elsewhere first.
+2. The 64 KB settings / calibration backups.
 3. **APRS-IS**: connect with the passcode, gate a heard frame, see it on aprs.fi.
 4. Remote view on a screen that sends pixel packets (band scope sweep).
 
