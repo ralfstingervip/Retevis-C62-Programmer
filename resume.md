@@ -1,0 +1,132 @@
+# Resume — C62 Programmer
+
+Where the project stands, so the next session can pick it up. Update at the end
+of every session. The spec and rules are in `CLAUDE.md`.
+
+## Status (2026-12-13, end of session 3)
+
+Session 1 wrote the four tabs. Session 2 was a UI and fix-up pass. Session 3 was
+the first hardware session: Opus 5.5 subagents tested the PC link side on the
+owner's radio (COM18, firmware v2.1.0) with a HackRF One, and the project went to
+GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's README).
+`cargo test` passes (8 tests + 1 ignored network test), `cargo build --release` is clean.
+
+| Area | Files | State |
+|---|---|---|
+| Window, look, port picker, tabs | `src/main.rs` | done |
+| PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** |
+| APRS over RF (RX and TX) | `src/aprs.rs` | **tested on the radio with the HackRF** |
+| APRS-IS login and gating | `src/aprs.rs` | written, NOT tested on the network |
+| Flash & Backup + GitHub download | `src/burn.rs`, `src/flash.rs` | written, NOT tested on hardware (needs burn mode) |
+
+### What session 3 found on the radio
+
+- **PC link**: opening the port (DTR / RTS on) does not reset or key the radio. No CRC
+  failures or resyncs in the whole session. About 190 commands, 1 lost (the first
+  after the first open); one `@A 1` was also lost once (the pill stays "off": press again).
+- **Fixed, `pclink.rs`**: the radio holds an `@k` key 150 ms (900 ms long press) and a
+  second `@k` inside that only lengthens the press, so quick clicks lost keys. The
+  writer thread now holds the next `@k` until the press is over + `KEY_GAP_MS` (60).
+  `Link::open` sends a lone LF first, so a line glitch cannot spoil the first command
+  (a guess at why that one command was lost; not reproduced).
+- **Settings**: the radio sends 59 keys, exactly the table's 59, all valid. Changes are
+  confirmed in about 100 ms. "Not taken by the radio" now shows after 0.6 s (was 1.6 s)
+  and an old one is cleared by the next change.
+- **Remote view**: Draw packets render right (fonts, colours, positions). This firmware
+  sent no Screen (RLE) packets on the screens visited: that decoder has only its unit test.
+- **APRS RX**: HackRF frames on 439.125 MHz, flat and pre-emphasised, 3/3 each, right
+  TNC2 text, sequence numbers in order.
+- **APRS TX** (1 W, 439.125 MHz, HackRF as receiver): status, position, message and a
+  330-byte frame each went on air exactly once, byte-right, FCS good, about 3.03 kHz
+  deviation. The radio confirms 1 s after a short send, 2 s after the longest.
+  `CONFIRM` is now 5 s (was 3 s: one late info packet would have sent a long frame twice).
+- **Interlocks** hold: APRS mode off, position 0,0, bad callsign, over-long frame are
+  refused before anything reaches the radio.
+- To drive the window from a script, use Windows UI Automation (egui's accessibility:
+  Invoke / Toggle by button name). Posted mouse messages do nothing.
+
+### What session 2 changed
+
+- **Look** (`main.rs`): dark theme, Segoe UI / Consolas from Windows, header with
+  port picker (list refreshes when opened) and Connect, underlined tabs, status bar,
+  window icon. Shared helpers for the tabs: `crate::card`, `primary`, `danger`,
+  `pill`, `empty_state`, colours `ACCENT` / `OK` / `WARN` / `ERR` / `MUTED`.
+- **Flash & Backup**: action cards left, burn-mode steps and job log right; disabled
+  buttons say why on hover. Fixes: a job now listens 1.5 s before sending anything
+  and refuses if it hears the PC link (radio booted normally: the 0x00 bytes of the
+  burn protocol would key the transmitter); a panicking job no longer leaves the tab
+  busy; a bad manifest download no longer replaces the saved good one; the
+  calibration question on full restore has Cancel; a `c62-calibration*` file is
+  refused as a settings restore.
+- **Settings**: one card per group, short label + editor + hint, fixed toolbar with a
+  search box. Fixed against the firmware source: `aint` is Off/10/20/30/60 min,
+  `asym` list order (Walker, Car, House, Truck, Bike, Moto, Camp, Digi), names for
+  `amsg`, `assid`, `tp`, `rog`. An edit in progress survives a fresh settings packet;
+  a value the radio does not take is reported ("Not taken by the radio").
+- **APRS**: cards for Station / Send / Radio / Internet, colour-tagged log. Fixes:
+  callsign, SSID, path and symbol validation; position 0,0 is refused; message ids
+  start from the clock; APRS-IS connect / write / silence timeouts; gating and
+  sending to APRS-IS need a verified login (`# logresp`); RF send is blocked with a
+  reason while APRS mode is off; state is cleared on Disconnect.
+- **Remote view**: screen in a bezel, whole-number scaling to fit, radio-style
+  keypad, status as a "Radio" card with names and units. Fixes: the texture is
+  rebuilt only when the screen changed; a short glyph table cannot panic; a command
+  line in progress is finished before the port closes (the radio would run it cut
+  short); only printable ASCII is ever written; clearer "Connection lost" reasons.
+
+## Hardware steps still open
+
+1. **Flash & Backup -> Full backup (4 MB)** in burn mode. Copy the file somewhere safe.
+   If the radio does not sync, suspect DTR/RTS first: `burn.rs` `Burner::connect`
+   sets both on (as Chrome's Web Serial is believed to; not confirmed). Each job
+   starts with a 1.5 s listen (`refuse_normal_mode`); a radio in burn mode must stay
+   silent through it.
+2. **Flash**, only once the backup from step 1 is verified.
+3. **APRS-IS**: connect with the passcode, gate a heard frame, see it on aprs.fi.
+4. Remote view on a screen that sends pixel packets (band scope sweep).
+
+RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APRS.
+
+## Things to know
+
+- Run from the project folder: `firmware/` (downloads) and `backups/` are created
+  in the current working directory.
+- Backup file dates are UTC.
+- "Download & flash" always includes the DSP image and skips whatever the radio
+  already holds (MD5 match).
+- Full restore: if the backup's calibration differs from the radio's, a
+  Yes / No / Cancel box asks whether to keep the radio's own calibration
+  (recommended). It is shown from the job thread and may open behind the window.
+- The last manifest is kept in `firmware/manifest.json` so backups work offline.
+- APRS tocall is `APZ062` (as the reference `c62_kiss.py`). An empty passcode logs
+  in receive-only: nothing is gated or sent to APRS-IS then.
+- A resent `@x` whose first copy did arrive goes out twice on RF.
+- Some settings the firmware adjusts by itself (dim level 1-4 becomes 5, voice
+  prompts fall back to Beep without the prompt file) show as "Not taken".
+- Disconnect can take up to about 1 s while a long `@x` line is going out.
+- The debug exe is about 450 MB (GNU toolchain keeps debug info inside the exe);
+  the release exe is 24 MB (`strip = true` in `Cargo.toml`).
+- UI review without a radio (session 2): a temporary block in `App::new` fed
+  made-up `Event`s to the tabs and a port-less `Link`, and a PowerShell script
+  captured the window with `PrintWindow`. Both were removed afterwards.
+- `cargo clippy` shows a few style-only notes in `remote.rs` and `settings.rs`.
+
+## Next
+
+- The open hardware steps above; fix what they show.
+
+## Not built (on purpose — ask if wanted)
+
+- Channel list editor / `channels.bin` flashing (the browser suite has one).
+- Speaker audio, PC microphone / PTT, mode buttons in Remote view.
+- Remote view: PC keyboard shortcuts, side-key combos, one-off long press,
+  saving a screenshot, a view of the radio's debug text.
+- APRS: automatic beacons, message acks, internet-to-RF gating, digipeating,
+  APRS-IS auto-reconnect, parsing positions for display (aprs.fi does that),
+  log search / save.
+- Flash: Cancel button for a running job, warning when the window is closed or
+  Connect is pressed during a job, "open backups folder" button, download sizes
+  and release notes per firmware.
+- Settings: hex editor for P25 NAC, real colour code / RAN values instead of
+  "value + 1", "revert all".
+- Baud-rate picker, light theme.
