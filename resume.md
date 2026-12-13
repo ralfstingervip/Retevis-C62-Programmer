@@ -3,23 +3,55 @@
 Where the project stands, so the next session can pick it up. Update at the end
 of every session. The spec and rules are in `CLAUDE.md`.
 
-## Status (2026-12-13, end of session 6)
+## Status (2026-12-13, end of session 7)
 
 Session 1 wrote the four tabs. Session 2 was a UI and fix-up pass. Session 3 was
 the first hardware session: Opus 5.5 subagents tested the PC link side on the
 owner's radio (COM18, firmware v2.1.0) with a HackRF One, and the project went to
 GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's README).
 Session 4 added the map to the APRS tab. Session 5 published release v0.1.0.
-Session 6 reworked the APRS tab after the owner's report (below); **nothing of
-session 6 has been run on the radio**.
+Session 6 reworked the APRS tab after the owner's report (below); session 7 ran its
+send path on the radio (next paragraph).
 `cargo test` passes (10 tests + 1 ignored network test), `cargo build --release` is clean.
+
+**Session 7 (2026-12-13): "Send position works once" found on the radio and fixed in the tab.**
+The owner reported it a second time. Two things were wrong:
+
+1. The owner runs `target\release\c62-programmer.exe`, and session 6 built its exe only as
+   the release asset in another target folder, so that exe was still commit `0f35445`.
+   **Rule: after any code change, `cargo build --release` in the project folder and check the exe's date.**
+2. The real cause, found with a hardware test the owner asked for (COM18, HackRF, 145.175 MHz,
+   1 W): **the radio thinks the channel is always busy.** It keys an APRS frame only while its
+   signal level is at or below the level of its FM squelch setting (`OpMode_APRS.cpp` CSMA,
+   `sql_levelToDbm`: -109 + 3 x squelch dBm, never under -97), holds the frame 30 s, then drops
+   it. The owner's radio reads a steady -78 to -75 dBm on 145.175 MHz (-98 on 439.125 MHz) and
+   its squelch was 10 = -79 dBm. So a frame went out only when the level dipped for a moment:
+   "works once". The HackRF saw nothing on the channel, so the reading is the radio's own
+   (noise it picks up on 2 m, or its level reading there): a firmware matter, not looked into.
+   - Squelch 10: 11 presses, 1 transmitted (`ax=ok` every time, `atx` did not move).
+   - Squelch 13 (-70 dBm): 5 of 5 on the air about 1 s after each press, all 5 decoded by the
+     HackRF, FCS good. Then 3 of 3 from the release exe's own window (UI Automation).
+   - **Fix (`aprs.rs`):** the tab keeps the radio's last 8 levels (status `r`, in APRS mode) and
+     its `sql` setting. The Radio card has a **Channel** row: "clear" or "busy: -78 dBm. The
+     radio transmits only at -79 dBm or below..." with a **Set squelch to N** button (the lowest
+     setting 6 dB over the reading; `@s sql N`). The "accepted" and "probably NOT transmitted"
+     log lines say the same when the channel reads busy.
+   - **The radio's squelch is now 13** (set with that button during the test; it is the FM
+     squelch too). Its APRS position was 0,0 and now holds the tab's saved one (the session 6
+     rule for a radio on 0,0, seen working).
+   - Seen and not looked into: the HackRF measured about 5.0 kHz peak deviation on 2 m (3.03 kHz
+     on 70 cm in session 3); its input was close to full scale, so the figure is not sure.
+   - Read in the firmware, not handled: in TETRA channel mode the info packet can pass 900
+     bytes and lose `axn`; a PTT felt on the cable pad during the radio's own transmit takes it
+     out of APRS mode (the tab logs "APRS mode went off").
+   - Lesson: two sessions of reading code did not find this; one run on the radio did.
 
 | Area | Files | State |
 |---|---|---|
 | Window, look, port picker, tabs | `src/main.rs` | done |
-| PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** (session 3; the LF in front of each line is newer) |
-| APRS over RF (RX and TX) | `src/aprs.rs` | tested on the radio with the HackRF in session 3; the session 6 rework is NOT |
-| APRS station settings shared with the radio | `src/aprs.rs` | written, NOT tested on the radio |
+| PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** (session 3; the LF in front of each line in session 7, no command lost) |
+| APRS over RF (RX and TX) | `src/aprs.rs` | **tested on the radio** with the HackRF: RX in session 3, Send position on 145.175 MHz in session 7. Status and message sends, and the "APRS mode went off" line, not since session 6 |
+| APRS station settings shared with the radio | `src/aprs.rs` | radio to tab, and a radio on 0,0 taking the tab's position: seen in session 7. Editing each field: NOT tested |
 | APRS-IS login and gating | `src/aprs.rs` | written, NOT tested on the network |
 | APRS map | `src/map.rs`, `src/aprs.rs` | looked at with made-up stations; NOT tried with a mouse or live traffic |
 | Full backup (burn mode) + GitHub download | `src/burn.rs`, `src/flash.rs` | **tested on the radio** |
@@ -65,6 +97,10 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
 - Checked by an independent review against the firmware source and by screenshots
   (980x740 and 760x520, a port-less link and made-up events); the Symbol and Path
   lists were not opened in that check.
+
+### Release v0.1.2 (2026-12-13, session 7)
+
+- The session 7 Channel row and squelch button, built as for v0.1.0 (see below).
 
 ### Release v0.1.1 (2026-12-13, session 6)
 
@@ -165,9 +201,9 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
 5. **Map** with a mouse: wheel zooms without scrolling the page, drag, + / −, Set home
    by click, marker tooltips; then with live RF and APRS-IS traffic.
 6. **APRS tab, session 6**: change each Station field and see it in the radio's menu
-   and the Settings tab, and the other way round; Connect with the radio on `N0CALL` /
-   0,0; "Send position" several times in a row on 145.175 MHz and read the `radio:`
-   log lines (accepted, on the air, NOT transmitted); leave APRS mode with a key.
+   and the Settings tab, and the other way round; Connect with the radio on `N0CALL`;
+   send a status and a message; leave APRS mode with a key and read the log line.
+   ("Send position" several times and a radio on 0,0: done in session 7.)
 
 RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APRS.
 
@@ -185,6 +221,12 @@ RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APR
 - APRS tocall is `APZ062` (as the reference `c62_kiss.py`). An empty passcode logs
   in receive-only: nothing is gated or sent to APRS-IS then.
 - A resent `@x` whose first copy did arrive goes out twice on RF.
+- The radio sends an APRS frame only while its signal level is at or below its squelch
+  level (-109 + 3 x squelch dBm, at least -97), and drops the frame after 30 s. The Radio
+  card's Channel row shows it. A noisy 2 m channel needs a higher squelch (session 7).
+- To drive the real window on the radio: UI Automation by button name (Connect, the tabs,
+  Send position) works on the release exe; a temporary `#[ignore]` test that feeds a real
+  `Link` into `AprsTab` prints more (levels, `atx`, `axn`). Remove the test afterwards.
 - Some settings the firmware adjusts by itself (dim level 1-4 becomes 5, voice
   prompts fall back to Beep without the prompt file) show as "Not taken".
 - Disconnect can take up to about 1 s while a long `@x` line is going out.

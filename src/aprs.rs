@@ -487,6 +487,18 @@ fn ax_words(ax: &str) -> &str {
     }
 }
 
+/// The radio keys a frame only while its signal level is at or below this, in
+/// dBm: the level of its FM squelch setting, never under -97 (OpMode_APRS.cpp
+/// CSMA, `sql_levelToDbm` in utils.h). Above it the channel counts as busy.
+fn clear_at(sql: i32) -> i32 {
+    (-109 + 3 * sql.clamp(0, 15)).max(-97)
+}
+
+/// The lowest squelch setting whose level is 6 dB over a channel reading.
+fn squelch_over(dbm: i32) -> Option<i32> {
+    (1..=15).find(|&s| clear_at(s) >= dbm + 6)
+}
+
 // ---------- APRS-IS client ----------
 
 enum IsMsg {
@@ -707,6 +719,10 @@ pub struct AprsTab {
     last_send: (String, Color32),
     /// The tab's Turn off was pressed: APRS mode going off is expected
     asked_off: bool,
+    /// The radio's squelch setting, and its last signal levels on the APRS
+    /// frequency (dBm): together they say whether it will key (`clear_at`)
+    sql: Option<i32>,
+    rssi: VecDeque<i32>,
 }
 
 impl AprsTab {
@@ -742,7 +758,26 @@ impl AprsTab {
             owed_at: Instant::now(),
             last_send: ("none yet".into(), MUTED),
             asked_off: false,
+            sql: None,
+            rssi: VecDeque::new(),
         }
+    }
+
+    /// The channel never read clear lately: (its lowest level, the level the
+    /// radio keys at). The radio then holds a frame 30 s and drops it.
+    fn busy(&self) -> Option<(i32, i32)> {
+        let (low, limit) = (*self.rssi.iter().min()?, clear_at(self.sql?));
+        (low > limit).then_some((low, limit))
+    }
+
+    /// The busy channel in words, for the log; empty when it is clear.
+    fn busy_note(&self) -> String {
+        let Some((low, limit)) = self.busy() else { return String::new() };
+        let fix = match squelch_over(low) {
+            Some(s) => format!("Squelch {s} or more clears it (button on the Radio card)"),
+            None => "No squelch setting is above that".into(),
+        };
+        format!(". The radio reads {low} dBm on the channel and transmits only at {limit} dBm or below, the level of its squelch setting. {fix}")
     }
 
     /// A Station group was changed here: it goes to the radio once its editor is let go.
@@ -869,7 +904,19 @@ impl AprsTab {
                     self.gated += 1;
                 }
             }
+            Event::Status(f) => {
+                // The level is the APRS frequency's only while APRS mode has the radio
+                if self.info.get("aprs").is_some_and(|v| v == "1")
+                    && let Some(r) = f.get("r").and_then(|v| v.parse().ok())
+                {
+                    self.rssi.push_back(r);
+                    if self.rssi.len() > 8 {
+                        self.rssi.pop_front();
+                    }
+                }
+            }
             Event::Settings(f) => {
+                self.sql = f.get("sql").and_then(|v| v.parse().ok()).or(self.sql);
                 // First packet since Connect: the radio wins, but where it has
                 // no callsign or no position and the tab has, the tab's goes over
                 if !self.synced {
@@ -912,7 +959,8 @@ impl AprsTab {
                         }
                         self.owed += 1;
                     }
-                    self.tx_log(format!("radio: {}", ax_words(&ax)), ax_words(&ax), WARN);
+                    let note = if ax == "ok" { self.busy_note() } else { String::new() };
+                    self.tx_log(format!("radio: {}{note}", ax_words(&ax)), ax_words(&ax), WARN);
                 }
                 // ponytail: a rise is put to our frames first; the radio's own
                 // beacon keyed while ours waits is taken for ours. Fine for a log.
@@ -930,6 +978,9 @@ impl AprsTab {
                     }
                 }
                 let on = self.info.get("aprs").is_some_and(|v| v == "1");
+                if on != was_on {
+                    self.rssi.clear(); // the levels were another frequency's
+                }
                 if was_on && !on {
                     if !self.asked_off {
                         self.log(
@@ -976,6 +1027,8 @@ impl AprsTab {
             self.pending = None;
             self.queue.clear();
             self.info.clear();
+            self.rssi.clear();
+            self.sql = None;
             self.last_seq = None;
             self.edits.retain(|e| e.1.is_none());
             self.synced = false;
@@ -1005,7 +1058,7 @@ impl AprsTab {
             let text = "radio: no transmit seen for 35 s, so probably NOT transmitted: no clear channel for 30 s \
                         (a signal above the squelch level; a higher squelch setting raises that level), \
                         or transmit is disabled. The radio's screen says \"Ch busy - dropped\" when it drops a frame";
-            self.tx_log(text.into(), "probably NOT transmitted: channel busy", ERR);
+            self.tx_log(format!("{text}{}", self.busy_note()), "probably NOT transmitted: channel busy", ERR);
         }
         // A change the radio had time to take: ask, and its answer wins
         let n = self.edits.len();
@@ -1342,6 +1395,26 @@ impl AprsTab {
                 muted(ui, "Frequency");
                 ui.label(format!("{} MHz", self.mhz()));
                 ui.end_row();
+                // Whether the radio will key: it holds a frame while the channel reads busy
+                if let (Some("1"), Some(&low), Some(limit)) = (on, self.rssi.iter().min(), self.sql.map(clear_at)) {
+                    muted(ui, "Channel");
+                    ui.vertical(|ui| {
+                        if low <= limit {
+                            ui.label(format!("clear: {low} dBm (busy above {limit} dBm)"));
+                            return;
+                        }
+                        let text = format!("busy: {low} dBm. The radio transmits only at {limit} dBm or below, so a send waits 30 s and is dropped");
+                        ui.add(egui::Label::new(RichText::new(text).color(WARN)).wrap());
+                        if let Some(s) = squelch_over(low) {
+                            let hint = "The radio takes its Squelch setting as the busy level. It is the FM squelch too: \
+                                        weaker FM signals will no longer open it. It can be changed back on the Settings tab";
+                            if ui.button(format!("Set squelch to {s}")).on_hover_text(hint).clicked() {
+                                link.send(&format!("@s sql {s}"));
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
                 muted(ui, "Frames");
                 ui.label(format!("{} heard, {} transmitted", get("arx"), get("atx")));
                 ui.end_row();
@@ -1616,6 +1689,10 @@ mod tests {
 
     #[test]
     fn aprs_pure_functions() {
+        // The radio's busy level follows its squelch setting; 10 and 13 as measured on the radio
+        assert_eq!([0, 1, 4, 10, 13, 15, 99].map(clear_at), [-97, -97, -97, -79, -70, -64, -64]);
+        assert_eq!((squelch_over(-77), squelch_over(-110), squelch_over(-60)), (Some(13), Some(1), None));
+
         // frame -> text -> frame
         let mut f = ax25_frame("mycall-9", "APZ062", "WIDE1-1,WIDE2-1", b"!3455.71S/13836.04E[hi").unwrap();
         let text = tnc2(&f).unwrap();
