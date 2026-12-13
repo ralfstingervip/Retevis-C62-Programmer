@@ -5,6 +5,7 @@
 mod aprs;
 mod burn;
 mod flash;
+mod map;
 mod pclink;
 mod remote;
 mod settings;

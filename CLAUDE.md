@@ -5,7 +5,7 @@ All-in-one Windows desktop app (Rust) for the **Retevis C62** handheld running
 
 1. **Flash & Backup** — get firmware from GitHub and flash it; back up / restore the radio's flash.
 2. **Settings** — read the radio's settings, change them, save / load them as a file.
-3. **APRS** — RX: frames the radio hears are shown and gated to APRS-IS (so they show on aprs.fi). TX: packets written in the app are transmitted by the radio.
+3. **APRS** — RX: frames the radio hears are shown and gated to APRS-IS (so they show on aprs.fi). TX: packets written in the app are transmitted by the radio. A map shows the stations heard and picks the home position.
 4. **Remote view** — live mirror of the radio's 160x128 screen, with a keypad.
 
 ## Rule number one: keep it simple
@@ -39,10 +39,11 @@ speaks was first written there, in JavaScript / Python / C. Port from it:
 | `src/burn.rs` | Burn-mode protocol (SLIP, RAM burner, flash write / read / MD5). No UI |
 | `src/flash.rs` | Flash & Backup tab + GitHub download |
 | `src/settings.rs` | Settings tab |
-| `src/aprs.rs` | APRS tab: AX.25, APRS-IS client, gating |
+| `src/aprs.rs` | APRS tab: AX.25, APRS-IS client, gating, position parsing, stations |
+| `src/map.rs` | The map widget: OpenStreetMap tiles, pan / zoom, markers. No APRS |
 | `src/remote.rs` | Remote view tab: screen renderer, fonts, keypad |
 | `assets/` | Data built into the exe (radio fonts) |
-| `firmware/`, `backups/` | Created at run time: downloaded firmware, radio backups |
+| `firmware/`, `backups/`, `tiles/` | Created at run time: downloaded firmware, radio backups, cached map tiles |
 
 ## How the radio talks (two modes, one cable, 115200 baud)
 
@@ -74,10 +75,10 @@ cargo build --release
 cargo test                 # offline
 cargo test -- --ignored    # also fetches the GitHub manifest
 ```
-Run from the project folder: `firmware/` and `backups/` are made in the current directory.
+Run from the project folder: `firmware/`, `backups/` and `tiles/` are made in the current directory.
 
 Dependencies are fixed in `Cargo.toml` (eframe/egui 0.38, serialport, ureq with
-native-tls, serde, serde_json, md-5, base64, rfd). egui 0.38 note: `eframe::App`
+native-tls, serde, serde_json, md-5, base64, rfd, image for the map's PNG tiles). egui 0.38 note: `eframe::App`
 implements `ui(&mut self, ui, frame)` and `logic(&mut self, ctx, frame)`; panels are
 `egui::Panel::top("id").show(ui, ..)`. API source is in
 `%USERPROFILE%\.cargo\registry\src\`.

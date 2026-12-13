@@ -6,6 +6,7 @@
 //! packet's `ax` / `axn` fields report the last `@x` result, and
 //! `Event::Aprs` carries each frame heard. Only a send button transmits.
 
+use crate::map::Marker;
 use crate::pclink::{Event, Fields, Link};
 use crate::{ACCENT, ERR, MUTED, OK, WARN};
 use base64::prelude::{BASE64_STANDARD, Engine};
@@ -24,6 +25,8 @@ const TOCALL: &str = "APZ062";
 /// The radio takes at most this many bytes in an `@x` frame.
 const MAX_FRAME: usize = 330;
 const LOG_MAX: usize = 3000;
+/// Stations on the map; the oldest goes first
+const STATIONS_MAX: usize = 1000;
 /// How long to wait for `axn` to move after an `@x`, and how many tries.
 /// Measured: 1.0 s for a short frame, 2.0 s for a 330-byte one (0.9 s to
 /// write the line, then the once-a-second info); 5 s rides out a lost info
@@ -34,6 +37,8 @@ const TRIES: u32 = 3;
 const IS_SILENCE: Duration = Duration::from_secs(60);
 /// The log keeps at least this height; the cards above it scroll instead.
 const LOG_MIN: f32 = 160.0;
+/// The same for the map, which needs more room to be any use
+const MAP_MIN: f32 = 320.0;
 /// Width of the label column of the cards' forms.
 const LABEL_W: f32 = 72.0;
 /// Frames addressed to my callsign in the log
@@ -255,6 +260,112 @@ fn to_me(tnc2: &str, mycall: &str) -> bool {
         && info.get(1..10).is_some_and(|a| a.trim().eq_ignore_ascii_case(mycall))
 }
 
+/// Where a TNC2 line puts a station, object or item: (name, latitude,
+/// longitude). Plain, compressed and Mic-E positions; `None` for the rest.
+pub fn parse_position(tnc2: &str) -> Option<(String, f64, f64)> {
+    let (head, info) = tnc2.split_once(':')?;
+    let (src, path) = head.split_once('>')?;
+    let dest = path.split(',').next()?;
+    let b = info.as_bytes(); // by bytes: info may hold multi-byte characters
+    let name = |n: &[u8]| String::from_utf8_lossy(n).trim().to_string();
+    let (name, (lat, lon)) = match *b.first()? {
+        b'!' | b'=' => (src.to_string(), aprs_pos(&b[1..])?),
+        b'/' | b'@' => (src.to_string(), aprs_pos(b.get(8..)?)?), // after a 7-character timestamp
+        b'`' | b'\'' => (src.to_string(), mic_e(dest, &b[1..])?),
+        // `;NAME_____*DDHHMMz` then the position; `_` instead of `*` is a killed object
+        b';' if b.get(10) == Some(&b'*') => (name(&b[1..10]), aprs_pos(b.get(18..)?)?),
+        // `)NAME!` (3-9 characters) then the position; `_` instead of `!` is a killed item
+        b')' => {
+            let end = (4..b.len().min(11)).find(|&i| b[i] == b'!' || b[i] == b'_')?;
+            if b[end] == b'_' {
+                return None;
+            }
+            (name(&b[1..end]), aprs_pos(&b[end + 1..])?)
+        }
+        _ => return None,
+    };
+    let ok = lat.abs() <= 90.0 && lon.abs() <= 180.0 && !(lat == 0.0 && lon == 0.0) && !name.is_empty();
+    ok.then_some((name, lat, lon))
+}
+
+/// A plain `DDMM.hhN/DDDMM.hhW` or a compressed `/YYYYXXXX` position.
+fn aprs_pos(p: &[u8]) -> Option<(f64, f64)> {
+    if p.first()?.is_ascii_digit() {
+        return Some((dm(p.get(..8)?, 2, b'N', b'S')?, dm(p.get(9..18)?, 3, b'E', b'W')?));
+    }
+    // Compressed: symbol table, then 4 + 4 base-91 digits (13 bytes in all)
+    if p.len() < 13 || !matches!(p[0], b'/' | b'\\' | b'A'..=b'Z' | b'a'..=b'j') {
+        return None;
+    }
+    let b91 = |s: &[u8]| s.iter().try_fold(0.0, |v, &c| (33..=123).contains(&c).then(|| v * 91.0 + f64::from(c - 33)));
+    Some((90.0 - b91(&p[1..5])? / 380926.0, -180.0 + b91(&p[5..9])? / 190463.0))
+}
+
+/// `DDMM.hhN` (`deg` digits of degrees) in degrees. Spaces (position
+/// ambiguity) count as 0.
+fn dm(s: &[u8], deg: usize, pos: u8, neg: u8) -> Option<f64> {
+    if s[deg + 2] != b'.' {
+        return None;
+    }
+    let mut v = 0.0; // DDMMhh as one number
+    for &c in s[..deg + 2].iter().chain(&s[deg + 3..deg + 5]) {
+        v = v * 10.0 + if c == b' ' { 0.0 } else { f64::from(c.is_ascii_digit().then(|| c - b'0')?) };
+    }
+    let (d, m) = ((v / 10000.0).floor(), v % 10000.0 / 100.0);
+    let sign = match s[deg + 5].to_ascii_uppercase() {
+        c if c == pos => 1.0,
+        c if c == neg => -1.0,
+        _ => return None,
+    };
+    (m < 60.0).then_some(sign * (d + m / 60.0))
+}
+
+/// Mic-E: the latitude and the N/S, +100 and W/E flags are in the
+/// destination, the longitude in the first three info bytes.
+fn mic_e(dest: &str, info: &[u8]) -> Option<(f64, f64)> {
+    let d = dest.split('-').next()?.as_bytes();
+    if d.len() != 6 || info.len() < 3 {
+        return None;
+    }
+    let mut v = 0.0; // DDMMhh
+    for &c in d {
+        let digit = match c {
+            b'0'..=b'9' => c - b'0',
+            b'A'..=b'J' => c - b'A',
+            b'P'..=b'Y' => c - b'P',
+            b'K' | b'L' | b'Z' => 0, // ambiguity
+            _ => return None,
+        };
+        v = v * 10.0 + f64::from(digit);
+    }
+    let (lat, m) = ((v / 10000.0).floor(), v % 10000.0 / 100.0);
+    let flag = |i: usize| (b'P'..=b'Z').contains(&d[i]);
+    let mut deg = i32::from(info[0]) - 28 + if flag(4) { 100 } else { 0 };
+    if (180..=189).contains(&deg) {
+        deg -= 80;
+    } else if (190..=199).contains(&deg) {
+        deg -= 190;
+    }
+    let min = (i32::from(info[1]) - 28) % 60;
+    let hun = i32::from(info[2]) - 28;
+    if m >= 60.0 || !(0..=179).contains(&deg) || min < 0 || !(0..100).contains(&hun) {
+        return None;
+    }
+    let lat = lat + m / 60.0;
+    let lon = f64::from(deg) + (f64::from(min) + f64::from(hun) / 100.0) / 60.0;
+    Some((if flag(3) { lat } else { -lat }, if flag(5) { -lon } else { lon }))
+}
+
+/// The APRS-IS filter when the Filter box is empty: messages to me, and
+/// once home is set the stations within 50 km of it, for the map. Two
+/// decimals (about 1 km): the server need not know the house.
+fn default_filter(call: &str, lat: f64, lon: f64) -> String {
+    match lat == 0.0 && lon == 0.0 {
+        true => format!("g/{call}"),
+        false => format!("g/{call} r/{lat:.2}/{lon:.2}/50"),
+    }
+}
+
 /// `# logresp CALL verified, server T2XYZ`: was the passcode accepted?
 fn logresp(line: &str) -> Option<bool> {
     let r = line.strip_prefix("# logresp ")?;
@@ -401,6 +512,8 @@ pub struct Config {
     /// Send routes
     via_rf: bool,
     via_is: bool,
+    /// The bottom card shows the map, not the log
+    map: bool,
 }
 
 impl Default for Config {
@@ -409,7 +522,7 @@ impl Default for Config {
             callsign: String::new(),
             passcode: String::new(),
             server: "rotate.aprs2.net:14580".into(),
-            filter: String::new(), // empty: g/CALL (messages to me) on Connect
+            filter: String::new(), // empty: default_filter() on Connect
             lat: 0.0,
             lon: 0.0,
             comment: String::new(),
@@ -418,6 +531,7 @@ impl Default for Config {
             gate: false,
             via_rf: true,
             via_is: false,
+            map: false,
         }
     }
 }
@@ -436,6 +550,17 @@ struct LogLine {
     tag: &'static str,
     text: String,
     me: bool,
+}
+
+/// A station, object or item with a position, for the map.
+struct Station {
+    name: String,
+    lat: f64,
+    lon: f64,
+    /// Heard by the radio, not from the internet
+    rf: bool,
+    /// The time and the line, shown on hover
+    hover: String,
 }
 
 pub struct AprsTab {
@@ -458,6 +583,13 @@ pub struct AprsTab {
     msg_to: String,
     msg_text: String,
     msg_id: u32,
+    /// Oldest first; not saved between runs
+    stations: Vec<Station>,
+    map: crate::map::Map,
+    /// The map was shown once (and centred on home if set)
+    map_shown: bool,
+    /// "Set home" is armed: the next click on the map is the position
+    picking: bool,
 }
 
 impl AprsTab {
@@ -482,7 +614,16 @@ impl AprsTab {
             msg_to: String::new(),
             msg_text: String::new(),
             msg_id: (secs % 99999) as u32,
+            stations: Vec::new(),
+            map: crate::map::Map::new(),
+            map_shown: false,
+            picking: false,
         }
+    }
+
+    /// Home (my position), if set.
+    fn home(&self) -> Option<(f64, f64)> {
+        (self.cfg.lat != 0.0 || self.cfg.lon != 0.0).then_some((self.cfg.lat, self.cfg.lon))
     }
 
     pub fn config(&self) -> &Config {
@@ -502,10 +643,23 @@ impl AprsTab {
 
     fn log(&mut self, tag: &'static str, text: String) {
         let (_, _, _, h, m, s) = crate::utc_now();
+        // Stations for the map: what the radio hears and what APRS-IS sends. Parsed
+        // before the control characters go: Mic-E has them in its longitude.
+        let station = if matches!(tag, "RF" | "IS") { parse_position(&text) } else { None };
         // One row each: control characters (a CR at the end of a frame) become spaces
         let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let me = to_me(&text, &self.call().unwrap_or_default());
-        self.log.push_back(LogLine { time: format!("{h:02}:{m:02}:{s:02}"), tag, text, me });
+        let time = format!("{h:02}:{m:02}:{s:02}");
+        if let Some((name, lat, lon)) = station {
+            self.stations.retain(|s| s.name != name);
+            let from = if tag == "RF" { "heard by the radio" } else { "from the internet" };
+            let hover = format!("{time} UTC, {from}\n{text}");
+            self.stations.push(Station { name, lat, lon, rf: tag == "RF", hover });
+            if self.stations.len() > STATIONS_MAX {
+                self.stations.remove(0);
+            }
+        }
+        self.log.push_back(LogLine { time, tag, text, me });
         while self.log.len() > LOG_MAX {
             self.log.pop_front();
         }
@@ -713,7 +867,8 @@ impl AprsTab {
                 self.radio_card(right, link);
                 self.internet_card(right);
             });
-            self.log_card(ui, (view_h - (ui.cursor().top() - top)).max(LOG_MIN));
+            let min = if self.cfg.map { MAP_MIN } else { LOG_MIN };
+            self.log_card(ui, (view_h - (ui.cursor().top() - top)).max(min));
         });
     }
 
@@ -741,6 +896,7 @@ impl AprsTab {
 
                 ui.label("Position");
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding.x = 6.0; // two numbers and Map in the narrowest window
                     for (v, max, hint) in [
                         (&mut self.cfg.lat, 90.0, "Latitude, decimal degrees: south is negative"),
                         (&mut self.cfg.lon, 180.0, "Longitude, decimal degrees: west is negative"),
@@ -748,7 +904,11 @@ impl AprsTab {
                         let d = egui::DragValue::new(v).range(-max..=max).speed(0.0001).max_decimals(5).suffix("°");
                         ui.add(d).on_hover_text(hint);
                     }
-                    if self.cfg.lat == 0.0 && self.cfg.lon == 0.0 {
+                    if ui.small_button("Map").on_hover_text("Pick the position on the map below").clicked() {
+                        self.cfg.map = true;
+                        self.picking = true;
+                    }
+                    if self.home().is_none() && w >= 300.0 {
                         ui.label(RichText::new("not set").color(MUTED).small());
                     }
                 });
@@ -960,9 +1120,12 @@ impl AprsTab {
                 });
                 ui.end_row();
                 ui.label("Filter");
-                let hint = format!("g/{}", call.as_deref().unwrap_or("CALL"));
+                let hint = default_filter(call.as_deref().unwrap_or("CALL"), self.cfg.lat, self.cfg.lon);
                 ui.add_enabled(idle, TextEdit::singleline(&mut self.cfg.filter).hint_text(hint).desired_width(w))
-                    .on_hover_text("APRS-IS server filter. Empty: messages to your callsign (g/CALL)");
+                    .on_hover_text(
+                        "APRS-IS server filter. Empty: messages to your callsign (g/CALL) \
+                         and, once your position is set, stations within 50 km of it (r/LAT/LON/50)",
+                    );
                 ui.end_row();
             });
             ui.horizontal(|ui| {
@@ -1026,7 +1189,7 @@ impl AprsTab {
             p => p,
         };
         let filter = match self.cfg.filter.trim() {
-            "" => format!("g/{call}"),
+            "" => default_filter(call, self.cfg.lat, self.cfg.lon),
             f => f.to_string(),
         };
         let server = self.cfg.server.trim().to_string();
@@ -1037,14 +1200,22 @@ impl AprsTab {
         self.is = Some(is_connect(server, login, ctx));
     }
 
-    /// The log card, `h` high in all (it sits in a scroll area: heights are given, not taken).
+    /// The log / map card, `h` high in all (it sits in a scroll area: heights are given, not taken).
     fn log_card(&mut self, ui: &mut egui::Ui, h: f32) {
         crate::card(ui, "", |ui| {
             let inner = h - 2.0 * 13.0 - 4.0; // card margins, stroke, space after it
             let bottom = ui.cursor().top() + inner;
             ui.set_min_height(inner);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Log").size(16.0).strong());
+                for (map, name) in [(false, "Log"), (true, "Map")] {
+                    if ui.selectable_label(self.cfg.map == map, RichText::new(name).size(16.0).strong()).clicked() {
+                        self.cfg.map = map;
+                        self.picking &= map;
+                    }
+                }
+                if self.cfg.map {
+                    return self.map_header(ui);
+                }
                 ui.label(RichText::new(format!("{} lines, times in UTC", self.log.len())).color(MUTED).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!self.log.is_empty(), egui::Button::new("Clear")).clicked() {
@@ -1057,6 +1228,9 @@ impl AprsTab {
                 });
             });
             let rest = (bottom - ui.cursor().top()).max(40.0);
+            if self.cfg.map {
+                return self.map_view(ui, rest);
+            }
             if self.log.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(rest * 0.3);
@@ -1090,6 +1264,69 @@ impl AprsTab {
                     }
                 });
         });
+    }
+
+    /// The rest of the card's header in map view: count, legend, buttons.
+    fn map_header(&mut self, ui: &mut egui::Ui) {
+        let text = match self.picking {
+            true => RichText::new("Click the map to set home").color(WARN),
+            false => RichText::new(format!("{} stations", self.stations.len())).color(MUTED),
+        };
+        ui.label(text.small());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(!self.stations.is_empty(), egui::Button::new("Clear")).on_hover_text("Forget the stations").clicked() {
+                self.stations.clear();
+            }
+            let set = egui::Button::new("Set home").selected(self.picking);
+            if ui.add(set).on_hover_text("Then click the map: that spot becomes your position").clicked() {
+                self.picking = !self.picking;
+            }
+            let home = self.home();
+            if ui.add_enabled(home.is_some(), egui::Button::new("Home")).on_disabled_hover_text("Set your position first").clicked()
+                && let Some((lat, lon)) = home
+            {
+                self.map.centre(lat, lon, self.map.zoom().max(10));
+            }
+            if self.picking {
+                return; // the hint takes the legend's room in a narrow window
+            }
+            ui.add_space(4.0);
+            for (colour, what) in [(ACCENT, "internet"), (OK, "RF heard"), (ME, "home")] {
+                ui.label(RichText::new(what).color(MUTED).small());
+                let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.5, colour);
+            }
+        });
+    }
+
+    /// The map, `h` high: stations, home on top. A click sets home only while "Set home" is armed.
+    fn map_view(&mut self, ui: &mut egui::Ui, h: f32) {
+        let home = self.home();
+        if !self.map_shown {
+            self.map_shown = true;
+            if let Some((lat, lon)) = home {
+                self.map.centre(lat, lon, 10);
+            }
+        }
+        let label = self.call().unwrap_or_else(|_| "Home".into());
+        let home_hover = format!("Home: {:.5}, {:.5}", self.cfg.lat, self.cfg.lon);
+        let mut markers: Vec<Marker> = self
+            .stations
+            .iter()
+            .map(|s| Marker { lat: s.lat, lon: s.lon, label: &s.name, colour: if s.rf { OK } else { ACCENT }, hover: &s.hover })
+            .collect();
+        if let Some((lat, lon)) = home {
+            markers.push(Marker { lat, lon, label: &label, colour: ME, hover: &home_hover });
+        }
+        let size = egui::vec2(ui.available_width(), h);
+        if let Some((lat, lon)) = self.map.show(ui, size, &markers, self.picking)
+            && self.picking
+        {
+            let round = |v: f64| (v * 1e5).round() / 1e5;
+            self.cfg.lat = round(lat);
+            self.cfg.lon = round(lon);
+            self.picking = false;
+        }
     }
 }
 
@@ -1174,5 +1411,34 @@ mod tests {
 
         assert!(to_me("N0CALL>APZ062::VK5URD-1 :hi{1", me));
         assert!(!to_me("N0CALL>APZ062::VK5URD   :hi{1", me));
+
+        // Positions. Spec (APRS 1.01) examples: plain 49°03.50' N 72°01.75' W
+        let at = |line: &str| parse_position(line).map(|(n, la, lo)| (n, (la * 1e5).round() / 1e5, (lo * 1e5).round() / 1e5));
+        let p = |name: &str, lat, lon| Some((name.to_string(), lat, lon));
+        assert_eq!(at("N0CALL>APRS:!4903.50N/07201.75W-Test"), p("N0CALL", 49.05833, -72.02917));
+        assert_eq!(at("N0CALL>APRS:@092345z4903.50N/07201.75W>"), p("N0CALL", 49.05833, -72.02917));
+        assert_eq!(at("N0CALL>APRS:=4903.  N/07201.  W-"), p("N0CALL", 49.05, -72.01667)); // ambiguity
+        // compressed: "5L!!" = 15427503 / 380926 = 40.5 -> 49.5 N; "<*e7" = 20427156 / 190463 = 107.25 -> 72.75 W
+        assert_eq!(at("N0CALL>APRS:=/5L!!<*e7>7P["), p("N0CALL", 49.5, -72.75));
+        // Mic-E: S32U6T is 33°25.64' N, no +100, W; "(_f" is 12° 7.74' (40-28, 95-28-60, 102-28).
+        // The 112° of the spec's longitude example needs the +100 flag: S32UVT.
+        assert_eq!(at("N0CALL>S32U6T,WIDE1-1:`(_f n\"Oj/"), p("N0CALL", 33.42733, -12.129));
+        assert_eq!(at("N0CALL>S32UVT-2:`(_f n\"Oj/"), p("N0CALL", 33.42733, -112.129));
+        assert_eq!(at("N0CALL>S32U6T:`\x1c_f n\"Oj/"), p("N0CALL", 33.42733, -0.129)); // 0° is a control character
+        assert_eq!(at("N0CALL>APRS:;LEADER   *092345z4903.50N/07201.75W>"), p("LEADER", 49.05833, -72.02917));
+        assert_eq!(at("N0CALL>APRS:;LEADER   _092345z4903.50N/07201.75W>"), None); // killed
+        assert_eq!(at("N0CALL>APRS:)AID #2!4903.50N/07201.75WA"), p("AID #2", 49.05833, -72.02917));
+        assert_eq!(at("N0CALL>APRS:)AID #2_4903.50N/07201.75WA"), None);
+        assert_eq!(at("N0CALL>APRS:!0000.00N/00000.00E-"), None);
+        assert_eq!(at("N0CALL>APRS:!9500.00N/07201.75W-"), None);
+        assert_eq!(at("N0CALL>APRS:!4963.00N/07201.75W-"), None);
+        for bad in ["", "N0CALL", "N0CALL>APRS:", "N0CALL>APRS:!", "N0CALL>APRS:!49é3.50N", "N0CALL>APRS:;é", "N0CALL>APRS:)é!é",
+            "N0CALL>APRS:/é", "N0CALL>S3é:`(_f", "N0CALL>S32U6T:`é", "N0CALL>APRS:=/5L!!<*", "N0CALL>APRS:>status"]
+        {
+            assert_eq!(at(bad), None, "{bad}");
+        }
+
+        assert_eq!(default_filter("N0CALL", 0.0, 0.0), "g/N0CALL");
+        assert_eq!(default_filter("N0CALL", -34.9285, 138.6007), "g/N0CALL r/-34.93/138.60/50");
     }
 }

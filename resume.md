@@ -3,13 +3,14 @@
 Where the project stands, so the next session can pick it up. Update at the end
 of every session. The spec and rules are in `CLAUDE.md`.
 
-## Status (2026-12-13, end of session 3)
+## Status (2026-12-13, end of session 4)
 
 Session 1 wrote the four tabs. Session 2 was a UI and fix-up pass. Session 3 was
 the first hardware session: Opus 5.5 subagents tested the PC link side on the
 owner's radio (COM18, firmware v2.1.0) with a HackRF One, and the project went to
 GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's README).
-`cargo test` passes (8 tests + 1 ignored network test), `cargo build --release` is clean.
+Session 4 added the map to the APRS tab (below).
+`cargo test` passes (9 tests + 1 ignored network test), `cargo build --release` is clean.
 
 | Area | Files | State |
 |---|---|---|
@@ -17,8 +18,26 @@ GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's
 | PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** |
 | APRS over RF (RX and TX) | `src/aprs.rs` | **tested on the radio with the HackRF** |
 | APRS-IS login and gating | `src/aprs.rs` | written, NOT tested on the network |
+| APRS map | `src/map.rs`, `src/aprs.rs` | looked at with made-up stations; NOT tried with a mouse or live traffic |
 | Full backup (burn mode) + GitHub download | `src/burn.rs`, `src/flash.rs` | **tested on the radio** |
 | Flashing, restore, 64 KB backups | `src/burn.rs`, `src/flash.rs` | written, NOT tested on hardware |
+
+### What session 4 added: the APRS map
+
+- The card under the APRS cards has a **Log / Map** switch (remembered). The map is
+  `src/map.rs`: OpenStreetMap tiles fetched by one thread (User-Agent
+  `C62Programmer/<version>`), cached for good in `tiles/z/x/y.png`, drag to pan, wheel
+  or + / − to zoom. No request is made until the map is first shown.
+- **Home**: `Set home` (or the `Map` button beside Position), then a click on the map,
+  writes the position (5 decimals). `Home` recentres.
+- **Stations**: every RF and APRS-IS line is parsed for a position (plain, compressed,
+  Mic-E, objects, items) and kept by name, newest 1000, not saved. Green = heard by the
+  radio, blue = internet, yellow = home; hover shows the time and the line.
+- An empty APRS-IS Filter now means `g/CALL r/LAT/LON/50` once home is set (2 decimals),
+  so the stations within 50 km come in. That also puts their lines in the log.
+- New dependency line `image` (PNG decoding): it was already built as part of eframe.
+- Checked by screenshot only, at 980x740 and 760x520, with made-up stations. At the
+  default window size the map (at least 320 high) is partly below the fold: the page scrolls.
 
 ### What session 3 found on the radio
 
@@ -87,13 +106,15 @@ GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's
 2. The 64 KB settings / calibration backups.
 3. **APRS-IS**: connect with the passcode, gate a heard frame, see it on aprs.fi.
 4. Remote view on a screen that sends pixel packets (band scope sweep).
+5. **Map** with a mouse: wheel zooms without scrolling the page, drag, + / −, Set home
+   by click, marker tooltips; then with live RF and APRS-IS traffic.
 
 RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APRS.
 
 ## Things to know
 
-- Run from the project folder: `firmware/` (downloads) and `backups/` are created
-  in the current working directory.
+- Run from the project folder: `firmware/` (downloads), `backups/` and `tiles/` (map
+  cache; delete it to fetch fresh tiles) are created in the current working directory.
 - Backup file dates are UTC.
 - "Download & flash" always includes the DSP image and skips whatever the radio
   already holds (MD5 match).
@@ -125,8 +146,10 @@ RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APR
 - Remote view: PC keyboard shortcuts, side-key combos, one-off long press,
   saving a screenshot, a view of the radio's debug text.
 - APRS: automatic beacons, message acks, internet-to-RF gating, digipeating,
-  APRS-IS auto-reconnect, parsing positions for display (aprs.fi does that),
-  log search / save.
+  APRS-IS auto-reconnect, log search / save.
+- Map: APRS symbol icons (stations are dots), tracks, station list, expiry of old
+  stations, saved view, tile expiry, a filter-radius setting, positions inside
+  third-party (`}`) packets.
 - Flash: Cancel button for a running job, warning when the window is closed or
   Connect is pressed during a job, "open backups folder" button, download sizes
   and release notes per firmware.

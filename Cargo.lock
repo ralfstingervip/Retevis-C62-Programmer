@@ -542,6 +542,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "eframe",
+ "image",
  "md-5",
  "rfd",
  "serde",
