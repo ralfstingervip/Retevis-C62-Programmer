@@ -1,9 +1,11 @@
-﻿//! C62 Programmer: flash, back up, set up, APRS and remote view for the
-//! Retevis C62 running Ultra 62 firmware. One window, four tabs.
+﻿//! C62 Programmer: flash, back up, set up, channels, APRS and remote view for the
+//! Retevis C62 running Ultra 62 firmware. One window, five tabs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aprs;
 mod burn;
+mod channels;
+mod chlist;
 mod flash;
 mod map;
 mod pclink;
@@ -147,6 +149,7 @@ fn icon() -> egui::IconData {
 enum Tab {
     Flash,
     Settings,
+    Channels,
     Aprs,
     Remote,
 }
@@ -159,6 +162,7 @@ struct App {
     link_error: String,
     flash: flash::FlashTab,
     settings: settings::SettingsTab,
+    channels: channels::ChannelsTab,
     aprs: aprs::AprsTab,
     remote: remote::RemoteTab,
 }
@@ -209,6 +213,7 @@ impl App {
             link_error: String::new(),
             flash: flash::FlashTab::new(),
             settings: settings::SettingsTab::new(),
+            channels: channels::ChannelsTab::new(get("channels")),
             aprs: aprs::AprsTab::new(aprs_cfg),
             remote: remote::RemoteTab::new(),
         }
@@ -256,6 +261,7 @@ impl App {
             for (t, name) in [
                 (Tab::Flash, "Flash & Backup"),
                 (Tab::Settings, "Settings"),
+                (Tab::Channels, "Channels"),
                 (Tab::Aprs, "APRS"),
                 (Tab::Remote, "Remote view"),
             ] {
@@ -316,6 +322,7 @@ impl eframe::App for App {
             match self.tab {
                 Tab::Flash => self.flash.ui(ui, &self.port, link.is_some()),
                 Tab::Settings => self.settings.ui(ui, link),
+                Tab::Channels => self.channels.ui(ui, &self.port, link.is_some(), &self.flash),
                 Tab::Aprs => self.aprs.ui(ui, link),
                 Tab::Remote => self.remote.ui(ui, link),
             }
@@ -324,6 +331,9 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("port", self.port.clone());
+        if let Some(s) = self.channels.saved() {
+            storage.set_string("channels", s);
+        }
         if let Ok(s) = serde_json::to_string(self.aprs.config()) {
             storage.set_string("aprs", s);
         }

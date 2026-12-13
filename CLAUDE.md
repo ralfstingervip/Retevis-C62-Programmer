@@ -1,12 +1,13 @@
 # C62 Programmer
 
 All-in-one Windows desktop app (Rust) for the **Retevis C62** handheld running
-**Ultra 62** firmware (OpenRTX fork). One window, four tabs:
+**Ultra 62** firmware (OpenRTX fork). One window, five tabs:
 
 1. **Flash & Backup** — get firmware from GitHub and flash it; back up / restore the radio's flash.
 2. **Settings** — read the radio's settings, change them, save / load them as a file.
-3. **APRS** — RX: frames the radio hears are shown and gated to APRS-IS (so they show on aprs.fi). TX: packets written in the app are transmitted by the radio. A map shows the stations heard and picks the home position.
-4. **Remote view** — live mirror of the radio's 160x128 screen, with a keypad.
+3. **Channels** — the radio's channel list (0x2C0000) as a spreadsheet: dropdowns, copy / paste with Excel, CSV, read / write in burn mode.
+4. **APRS** — RX: frames the radio hears are shown and gated to APRS-IS (so they show on aprs.fi). TX: packets written in the app are transmitted by the radio. A map shows the stations heard and picks the home position.
+5. **Remote view** — live mirror of the radio's 160x128 screen, with a keypad.
 
 ## Rule number one: keep it simple
 
@@ -25,6 +26,7 @@ speaks was first written there, in JavaScript / Python / C. Port from it:
 |---|---|
 | Burn-mode flash protocol | `docs\cskburn.js`, flow in `docs\app.js`, `scripts\c62\FLASHING.md` |
 | Firmware manifest | `docs\firmware\manifest.json` |
+| Channel list format + browser editor | `docs\chlist.js`, `scripts\chlist.py`, `docs\app.js` |
 | PC link packets + commands | `platform\targets\c62\pclink_c62.h` (the spec), `pclink_c62.c`, `pclink_cmd_c62.c`, `docs\pclink.js` |
 | Settings keys and ranges | `platform\targets\c62\pclink_settings_c62.c` |
 | Screen renderer + fonts | `docs\pclink.js` (`RadioScreenRenderer`), `docs\radio_fonts.js` |
@@ -39,6 +41,8 @@ speaks was first written there, in JavaScript / Python / C. Port from it:
 | `src/burn.rs` | Burn-mode protocol (SLIP, RAM burner, flash write / read / MD5). No UI |
 | `src/flash.rs` | Flash & Backup tab + GitHub download |
 | `src/settings.rs` | Settings tab |
+| `src/chlist.rs` | Channel list image codec (`channels.bin`, OCHL / DMRC / P25X). No UI |
+| `src/channels.rs` | Channels tab |
 | `src/aprs.rs` | APRS tab: AX.25, APRS-IS client, gating, position parsing, stations |
 | `src/map.rs` | The map widget: OpenStreetMap tiles, pan / zoom, markers. No APRS |
 | `src/remote.rs` | Remote view tab: screen renderer, fonts, keypad |
@@ -48,7 +52,7 @@ speaks was first written there, in JavaScript / Python / C. Port from it:
 ## How the radio talks (two modes, one cable, 115200 baud)
 
 - **Burn mode** (radio off → hold lower side key → on; screen stays dark): boot ROM
-  speaks the cskburn SLIP protocol. Used only by the Flash & Backup tab, which opens
+  speaks the cskburn SLIP protocol. Used only by the Flash & Backup and Channels tabs, which open
   the port itself for each job. Flash map: firmware `0x000000`, DSP `0x100000`,
   settings `0x2B0000` (64 KB), channels `0x2C0000` (64 KB), calibration `0x3B0000`
   (64 KB, per unit, irreplaceable), total 4 MB.

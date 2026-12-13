@@ -3,6 +3,35 @@
 Where the project stands, so the next session can pick it up. Update at the end
 of every session. The spec and rules are in `CLAUDE.md`.
 
+## Status (2026-12-14, end of session 8)
+
+**Session 8: brought up to Ultra 62 v2.2.1, and a Channels tab.** Two Opus 5.5 subagents.
+`cargo test` passes (12 tests + 1 ignored), release exe rebuilt. Nothing here was run on a radio.
+
+- **Settings tab (v2.2.0 "VFO = channel")**: the routing keys (`slot`, `cc`, `dtxcc`, `dtxtg`,
+  `nran`, `ntxtg`, `pnac`, `ydgid`) are now the **VFO's** routing: a PC-link set re-seeds the
+  VFO at once in VFO mode (`ui.c` `_ui_takeSettingsChange`), memory channels keep their own.
+  Labels / hints say so. `ntxran` is read by nothing now: off the tab, dropped silently from
+  old settings files. `can` writes the M17 channel in use; reads show the VFO's (firmware
+  known limit, so "Not taken" can show on an M17 memory channel).
+- **APRS tab**: the Radio card's Frequency is an MHz box, sent as `@s af <Hz>` (new in
+  v2.2.0); 144-148 / 420-450 MHz only, checked before sending; the radio's info wins after 2 s.
+  The Channel row's levels are cleared when the frequency changes.
+- **Channels tab** (`chlist.rs` codec, `channels.rs` tab): spreadsheet of the channel list at
+  0x2C0000; dropdowns for mode, bandwidth, TX, tones, CC, TS, call type, P25 site; red cells
+  with a reason. Row tools: add / insert / duplicate / delete / move. Select rows by their
+  numbers (Shift, Ctrl); Ctrl+C / Ctrl+V (and buttons) as tab-separated text, so rows go to
+  and from Excel. Import / Export CSV. Open `.bin`, a 4 MB backup (its 0x2C0000 slice) or
+  `.csv`; Save `.bin`. Read from / Write to radio in burn mode through the Flash tab's job
+  runner (one job at a time); Write needs a full backup (or the tick) and no red cells, writes
+  the 64 KB slot padded with 0xFF (a stale DMRC / P25X block behind a shorter list would
+  otherwise be found by the firmware). The radio loads the list only at power-up.
+  Format: channel records are kept as raw fields, so every mode and hidden field round-trips;
+  contacts / P25X / TETRA kept as bytes. Parse -> compile is byte-identical with `chlist.py`
+  output (test fixture `assets/channels_test.bin`; also checked on `example.h`,
+  `gmrs_example.h`, `ttc_tetra.h`). Working list saved across restarts (image in base64).
+  Checked by screenshots only: dropdowns, Ctrl+C / V not tried with a mouse and keyboard.
+
 ## Status (2026-12-13, end of session 7)
 
 Session 1 wrote the four tabs. Session 2 was a UI and fix-up pass. Session 3 was
@@ -49,6 +78,7 @@ The owner reported it a second time. Two things were wrong:
 | Area | Files | State |
 |---|---|---|
 | Window, look, port picker, tabs | `src/main.rs` | done |
+| Channels tab | `src/chlist.rs`, `src/channels.rs` | written (session 8), codec tested against `chlist.py`; Read / Write to radio NOT tested on hardware |
 | PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** (session 3; the LF in front of each line in session 7, no command lost) |
 | APRS over RF (RX and TX) | `src/aprs.rs` | **tested on the radio** with the HackRF: RX in session 3, Send position on 145.175 MHz in session 7. Status and message sends, and the "APRS mode went off" line, not since session 6 |
 | APRS station settings shared with the radio | `src/aprs.rs` | radio to tab, and a radio on 0,0 taking the tab's position: seen in session 7. Editing each field: NOT tested |
@@ -193,6 +223,9 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
 
 ## Hardware steps still open
 
+0. **Session 8**: Channels tab Read from radio, edit, Write, power-cycle and see the list; copy rows
+   to Excel and back; the APRS frequency box; a Settings routing key changing the VFO.
+
 1. **Flash** (Download & flash, flash a file) and **restore**: every write path. A
    verified full backup exists (`backups/`, 2026-12-12 UTC); keep a copy elsewhere first.
 2. The 64 KB settings / calibration backups.
@@ -243,7 +276,10 @@ RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APR
 
 ## Not built (on purpose — ask if wanted)
 
-- Channel list editor / `channels.bin` flashing (the browser suite has one).
+- Channels tab: the M1-M200 memory channels (settings region), editing DMR contacts / P25
+  talkgroups / sites / TETRA lists, `.h` and CHIRP / RadioID CSV, new P25 sites, DMR key ID,
+  undo, sorting, arrow-key moves between cells, a frozen row-number column. No M17 CAN or
+  D-STAR columns: the channel record has no field for them.
 - Speaker audio, PC microphone / PTT, mode buttons in Remote view.
 - Remote view: PC keyboard shortcuts, side-key combos, one-off long press,
   saving a screenshot, a view of the radio's debug text.

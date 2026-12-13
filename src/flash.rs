@@ -67,7 +67,7 @@ fn lock(sh: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 /// Handle a job thread uses to report back to the tab.
 #[derive(Clone)]
-struct Job {
+pub(crate) struct Job {
     sh: Arc<Mutex<Shared>>,
     ctx: egui::Context,
 }
@@ -78,11 +78,11 @@ impl Job {
         self.ctx.request_repaint();
     }
 
-    fn log(&self, msg: &str) {
+    pub(crate) fn log(&self, msg: &str) {
         self.push(Kind::Info, msg);
     }
 
-    fn progress(&self, done: usize, total: usize) {
+    pub(crate) fn progress(&self, done: usize, total: usize) {
         let mut s = lock(&self.sh);
         (s.done, s.total) = (done, total);
         self.ctx.request_repaint();
@@ -145,13 +145,13 @@ impl Job {
         Ok(b)
     }
 
-    fn stub(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn stub(&self) -> Result<Vec<u8>, String> {
         let m = self.manifest()?;
         self.get(&m.burner, "RAM burner")
     }
 
     /// Connect in burn mode and load the RAM burner.
-    fn connect(&self, port: &str, stub: &[u8]) -> Result<Burner, String> {
+    pub(crate) fn connect(&self, port: &str, stub: &[u8]) -> Result<Burner, String> {
         let j = self.clone();
         let mut b = Burner::connect(port, Box::new(move |m| j.log(m)))?;
         b.load_burner(stub, &mut |d, t| self.progress(d, t))?;
@@ -177,7 +177,7 @@ fn http_get(file: &str, label: &str) -> Result<Vec<u8>, String> {
 }
 
 /// File name of the newest 4 MB file in backups/, if there is one.
-fn latest_full_backup() -> Option<String> {
+pub(crate) fn latest_full_backup() -> Option<String> {
     fs::read_dir("backups")
         .ok()?
         .flatten()
@@ -373,7 +373,16 @@ impl FlashTab {
         }
     }
 
-    fn start(&self, ctx: &egui::Context, title: &str, f: impl FnOnce(&Job) -> Result<String, String> + Send + 'static) {
+    /// A burn-mode job is running (this tab's or the Channels tab's: they share the box)
+    pub(crate) fn busy(&self) -> bool {
+        lock(&self.sh).busy
+    }
+
+    pub(crate) fn has_log(&self) -> bool {
+        !lock(&self.sh).log.is_empty()
+    }
+
+    pub(crate) fn start(&self, ctx: &egui::Context, title: &str, f: impl FnOnce(&Job) -> Result<String, String> + Send + 'static) {
         {
             let mut s = lock(&self.sh);
             (s.busy, s.done, s.total, s.result) = (true, 0, 0, None);
@@ -603,7 +612,7 @@ impl FlashTab {
     }
 
     /// The job box: what runs or ran, its progress, its messages.
-    fn job_ui(&self, ui: &mut egui::Ui) {
+    pub(crate) fn job_ui(&self, ui: &mut egui::Ui) {
         let mut s = lock(&self.sh);
         crate::card(ui, "", |ui| {
             ui.horizontal(|ui| {

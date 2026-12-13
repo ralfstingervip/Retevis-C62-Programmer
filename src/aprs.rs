@@ -499,6 +499,14 @@ fn squelch_over(dbm: i32) -> Option<i32> {
     (1..=15).find(|&s| clear_at(s) >= dbm + 6)
 }
 
+/// An APRS frequency typed in MHz, in Hz, if the radio takes it for `@s af`:
+/// the bands of `aprs_txAllowed()` (aprs.c). The radio's 0 (its default) is
+/// not offered: the user types the frequency.
+fn af_hz(mhz: &str) -> Option<u32> {
+    let hz = (mhz.trim().parse::<f64>().ok()? * 1e6).round();
+    ((144e6..=148e6).contains(&hz) || (420e6..=450e6).contains(&hz)).then_some(hz as u32)
+}
+
 // ---------- APRS-IS client ----------
 
 enum IsMsg {
@@ -723,6 +731,10 @@ pub struct AprsTab {
     /// frequency (dBm): together they say whether it will key (`clear_at`)
     sql: Option<i32>,
     rssi: VecDeque<i32>,
+    /// The Frequency box while typed in; the `af` sent (Hz) and when: shown
+    /// until HOLD has passed, then the radio's info wins
+    af_text: Option<String>,
+    af_sent: Option<(u32, Instant)>,
 }
 
 impl AprsTab {
@@ -760,6 +772,8 @@ impl AprsTab {
             asked_off: false,
             sql: None,
             rssi: VecDeque::new(),
+            af_text: None,
+            af_sent: None,
         }
     }
 
@@ -936,6 +950,7 @@ impl AprsTab {
             Event::Info(f) => {
                 let atx = |i: &Fields| i.get("atx").and_then(|v| v.parse::<u64>().ok());
                 let (was_on, atx_was) = (self.info.get("aprs").is_some_and(|v| v == "1"), atx(&self.info));
+                let af_was = self.info.get("af").cloned();
                 self.info.extend(f.iter().map(|(k, v)| (k.clone(), v.clone())));
                 let axn = self.axn();
                 let mut result = None;
@@ -978,7 +993,7 @@ impl AprsTab {
                     }
                 }
                 let on = self.info.get("aprs").is_some_and(|v| v == "1");
-                if on != was_on {
+                if on != was_on || self.info.get("af") != af_was.as_ref() {
                     self.rssi.clear(); // the levels were another frequency's
                 }
                 if was_on && !on {
@@ -1033,8 +1048,20 @@ impl AprsTab {
             self.edits.retain(|e| e.1.is_none());
             self.synced = false;
             self.asked_off = false;
+            self.af_text = None;
+            self.af_sent = None;
             return;
         };
+        // The radio's info has had time to show a new frequency
+        if let Some((hz, at)) = self.af_sent
+            && at.elapsed() > HOLD
+        {
+            self.af_sent = None;
+            if self.info.get("af").and_then(|v| v.parse().ok()) != Some(hz) {
+                let text = format!("radio: APRS frequency {:.4} MHz not taken (it needs Ultra 62 v2.2.0 or later)", hz as f64 / 1e6);
+                self.log("TX", text);
+            }
+        }
         if let Some(p) = &self.pending
             && p.at.elapsed() >= CONFIRM
         {
@@ -1360,6 +1387,39 @@ impl AprsTab {
         hz.map_or("?".into(), |hz| format!("{:.4}", hz / 1e6))
     }
 
+    /// The radio's APRS frequency (`af`), editable: a finished entry in its
+    /// bands goes over as `@s af <Hz>` (firmware v2.2.0), then the info wins.
+    fn freq_editor(&mut self, ui: &mut egui::Ui, link: &Link) {
+        let radio = self.info.get("af").and_then(|v| v.parse::<u32>().ok());
+        let sent = self.af_sent.map(|s| format!("{:.4}", s.0 as f64 / 1e6));
+        let mut text = self.af_text.clone().or(sent).unwrap_or_else(|| self.mhz());
+        ui.horizontal(|ui| {
+            let hint = "The radio's APRS frequency: 144-148 or 420-450 MHz. Enter to send, Esc to undo";
+            let r = ui.add(TextEdit::singleline(&mut text).desired_width(80.0)).on_hover_text(hint);
+            ui.label("MHz");
+            if r.changed() {
+                self.af_text = Some(text.clone());
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.af_text = None;
+            }
+            let Some(typed) = &self.af_text else { return };
+            match af_hz(typed) {
+                Some(hz) if r.lost_focus() => {
+                    if Some(hz) != radio {
+                        link.send(&format!("@s af {hz}"));
+                        self.af_sent = Some((hz, Instant::now()));
+                    }
+                    self.af_text = None;
+                }
+                Some(_) => {}
+                None => {
+                    ui.label(RichText::new("144-148 or 420-450 MHz").color(ERR).small());
+                }
+            }
+        });
+    }
+
     fn radio_card(&mut self, ui: &mut egui::Ui, link: Option<&Link>) {
         crate::card(ui, "Radio", |ui| {
             let Some(link) = link else {
@@ -1367,7 +1427,8 @@ impl AprsTab {
                 ui.label(RichText::new("Connect it with the Connect button at the top right.").color(MUTED).small());
                 return;
             };
-            let on = self.info.get("aprs").map(String::as_str);
+            let on = self.info.get("aprs").cloned();
+            let on = on.as_deref();
             ui.horizontal(|ui| {
                 let (colour, text) = match on {
                     _ if self.info.is_empty() => (WARN, "Waiting for the radio..."),
@@ -1390,10 +1451,11 @@ impl AprsTab {
                 });
             });
             let get = |k: &str| self.info.get(k).map_or("?", String::as_str);
+            let frames = format!("{} heard, {} transmitted", get("arx"), get("atx"));
             form(ui, "aprs_radio", |ui| {
                 let muted = |ui: &mut egui::Ui, t: &str| ui.label(RichText::new(t).color(MUTED));
                 muted(ui, "Frequency");
-                ui.label(format!("{} MHz", self.mhz()));
+                self.freq_editor(ui, link);
                 ui.end_row();
                 // Whether the radio will key: it holds a frame while the channel reads busy
                 if let (Some("1"), Some(&low), Some(limit)) = (on, self.rssi.iter().min(), self.sql.map(clear_at)) {
@@ -1416,7 +1478,7 @@ impl AprsTab {
                     ui.end_row();
                 }
                 muted(ui, "Frames");
-                ui.label(format!("{} heard, {} transmitted", get("arx"), get("atx")));
+                ui.label(frames);
                 ui.end_row();
                 muted(ui, "Last send");
                 let (text, colour) = match self.owed {
@@ -1692,6 +1754,9 @@ mod tests {
         // The radio's busy level follows its squelch setting; 10 and 13 as measured on the radio
         assert_eq!([0, 1, 4, 10, 13, 15, 99].map(clear_at), [-97, -97, -97, -79, -70, -64, -64]);
         assert_eq!((squelch_over(-77), squelch_over(-110), squelch_over(-60)), (Some(13), Some(1), None));
+        // @s af: Hz, only in the radio's TX bands
+        assert_eq!(["145.175", " 144 ", "448.0000004", "450", "420.0"].map(af_hz).map(Option::unwrap), [145_175_000, 144_000_000, 448_000_000, 450_000_000, 420_000_000]);
+        assert!(["0", "143.999", "148.001", "439,125", "nan", "", "-145"].iter().all(|m| af_hz(m).is_none()));
 
         // frame -> text -> frame
         let mut f = ax25_frame("mycall-9", "APZ062", "WIDE1-1,WIDE2-1", b"!3455.71S/13836.04E[hi").unwrap();

@@ -22,6 +22,10 @@ use Kind::*;
 /// A key the radio has and this app does not know (newer firmware)
 const UNKNOWN: Kind = Text(64);
 
+/// Keys the radio still sends that do nothing since v2.2.0: not shown, not
+/// loaded from a file (`ntxran`: TX uses the channel's RAN, `nran` on the VFO)
+const DEAD: &[&str] = &["ntxran"];
+
 /// (key, label, hint, kind)
 type Item = (&'static str, &'static str, &'static str, Kind);
 
@@ -36,7 +40,10 @@ const SSIDS: &[&str] = &[
     "None",
 ];
 
-/// Every key the firmware knows, grouped as on the reference's panel
+/// Every key the firmware knows, grouped as on the reference's panel. Since
+/// v2.2.0 the routing keys ("VFO" here) are the VFO's: set in VFO mode they
+/// change it at once (`_ui_takeSettingsChange` in `ui.c`), else they seed the
+/// VFO's next block of that mode; memory channels keep their own.
 const GROUPS: &[(&str, &[Item])] = &[
     ("Display", &[
         ("bri", "Brightness", "5-100 %", Num(5, 100)),
@@ -76,33 +83,32 @@ const GROUPS: &[(&str, &[Item])] = &[
         ("acmt", "Comment", "Beacon message \"Custom comment\"; up to 15 characters", Text(15)),
     ]),
     ("M17", &[
-        ("can", "CAN", "0-15", Num(0, 15)),
+        ("can", "CAN", "0-15: the M17 channel in use, else the VFO's. Reads show the VFO's", Num(0, 15)),
         ("canrx", "Check CAN on receive", "", Check),
         ("meta", "Meta text", "Up to 52 characters", Text(52)),
         ("m17save", "Save M17 calls", "", Check),
     ]),
     ("DMR", &[
-        ("slot", "RX timeslot", "", Pick(&["Both", "TS1", "TS2"])),
-        ("cc", "RX colour code", "0 = any, 1-16 = CC 0-15", Num(0, 16)),
-        ("dtxcc", "TX colour code", "0 = CC 1, 1-16 = CC 0-15", Num(0, 16)),
-        ("dtxtg", "TX talkgroup", "0 = built-in", Num(0, 16_777_215)),
+        ("slot", "VFO timeslot", "Memory channels have their own", Pick(&["Both", "TS1", "TS2"])),
+        ("cc", "VFO RX colour code", "0 = any, 1-16 = CC 0-15", Num(0, 16)),
+        ("dtxcc", "VFO TX colour code", "0 = the RX one; unused while RX is any", Num(0, 16)),
+        ("dtxtg", "VFO TX talkgroup", "0 = built-in", Num(0, 16_777_215)),
         ("dtxid", "Radio ID", "0 = built-in", Num(0, 16_777_215)),
         ("dsave", "Save DMR calls", "", Check),
     ]),
     ("NXDN", &[
-        ("nran", "RX RAN", "0 = any, 1-64 = RAN 0-63", Num(0, 64)),
+        ("nran", "VFO RAN", "RX and TX: 0 = any (sends RAN 0), 1-64 = RAN 0-63", Num(0, 64)),
         ("nfol", "Follow trunked grants", "", Check),
         ("nhide", "Hide encrypted calls", "", Check),
-        ("ntxran", "TX RAN", "0 = RAN 1, 1-64 = RAN 0-63", Num(0, 64)),
-        ("ntxtg", "TX talkgroup", "0 = 1", Num(0, 65535)),
+        ("ntxtg", "VFO TX talkgroup", "0 = 1", Num(0, 65535)),
         ("ntxid", "Unit ID", "0 = 1", Num(0, 65535)),
         ("nsave", "Save NXDN calls", "", Check),
     ]),
     ("P25 and YSF", &[
-        ("pnac", "P25 RX NAC", "0 = any, else NAC + 1 (1-4096)", Num(0, 4096)),
+        ("pnac", "P25 VFO NAC", "RX and TX: 0 = any (sends 293), else NAC + 1 (1-4096)", Num(0, 4096)),
         ("pfol", "P25 follow trunk grants", "", Check),
         ("penc", "P25 show encrypted calls", "", Check),
-        ("ydgid", "YSF RX DG-ID", "0 = any, 1-99", Num(0, 99)),
+        ("ydgid", "YSF VFO RX DG-ID", "0 = any, 1-99", Num(0, 99)),
     ]),
     ("TETRA", &[
         ("tfol", "Follow calls", "", Check),
@@ -286,7 +292,7 @@ impl SettingsTab {
         let other = self
             .radio
             .keys()
-            .filter(|k| item(k).is_none() && hit("Other", k, "", ""))
+            .filter(|k| item(k).is_none() && !DEAD.contains(&k.as_str()) && hit("Other", k, "", ""))
             .map(|k| (k.clone(), "", "Not known to this app"))
             .collect();
         groups.push(("Other", other));
@@ -435,7 +441,7 @@ impl SettingsTab {
             Err(e) => return Some((format!("Could not load {name}: {e}"), crate::ERR)),
         };
         let (mut sent, mut skipped) = (0, Vec::new());
-        for (k, v) in map {
+        for (k, v) in map.into_iter().filter(|(k, _)| !DEAD.contains(&k.as_str())) {
             let v = match v {
                 serde_json::Value::String(s) => s,
                 serde_json::Value::Number(n) => n.to_string(),
@@ -473,7 +479,7 @@ mod tests {
         for (i, k) in keys.iter().enumerate() {
             assert!(!keys[..i].contains(k), "{k} twice");
         }
-        assert_eq!(keys.len(), 59); // pclink_settings_c62.c: 56 items, call, meta, acmt
+        assert_eq!(keys.len() + DEAD.len(), 59); // pclink_settings_c62.c: 56 items, call, meta, acmt
         assert!(valid("bri", kind_of("bri"), "5") && !valid("bri", kind_of("bri"), "4"));
         assert!(valid("asym", kind_of("asym"), "7") && !valid("asym", kind_of("asym"), "8"));
         assert!(valid("alat", kind_of("alat"), "-900000") && !valid("alat", kind_of("alat"), "900001"));
