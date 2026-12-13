@@ -128,6 +128,10 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
   (980x740 and 760x520, a port-less link and made-up events); the Symbol and Path
   lists were not opened in that check.
 
+### Release v0.2.0 (2026-12-14, session 8)
+
+- The session 8 changes (Ultra 62 v2.2.1, Channels tab), built as for v0.1.0 (see below).
+
 ### Release v0.1.2 (2026-12-13, session 7)
 
 - The session 7 Channel row and squelch button, built as for v0.1.0 (see below).
