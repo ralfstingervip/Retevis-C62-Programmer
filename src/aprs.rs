@@ -5,6 +5,11 @@
 //! `@x <base64>` queues an AX.25 frame (no FCS) for transmit, the info
 //! packet's `ax` / `axn` fields report the last `@x` result, and
 //! `Event::Aprs` carries each frame heard. Only a send button transmits.
+//! `ok` only means queued: the info's `atx` counts frames really keyed.
+//!
+//! The Station card is the radio's own APRS settings (`call` `assid` `alat`
+//! `alon` `asym` `apath` `acmt`, pclink_settings_c62.c): the radio's settings
+//! packet fills it, a finished change goes back with `@s key value`.
 
 use crate::map::Marker;
 use crate::pclink::{Event, Fields, Link};
@@ -45,25 +50,26 @@ const LABEL_W: f32 = 72.0;
 const ME: Color32 = Color32::from_rgb(255, 205, 90);
 const ME_BG: Color32 = Color32::from_rgb(62, 50, 22);
 
-/// The firmware's own symbols (settings.rs `asym`); any other two characters work too.
+/// The radio's symbols, by `asym` (aprs.c `symbolPresets`).
 const SYMBOLS: [(&str, &str); 8] = [
-    ("/[", "Jogger"),
+    ("/[", "Walker"),
     ("/>", "Car"),
     ("/-", "House"),
-    ("/b", "Bike"),
     ("/k", "Truck"),
-    ("/s", "Boat"),
-    ("/Y", "Yacht"),
-    ("/#", "Digipeater"),
+    ("/b", "Bike"),
+    ("/<", "Moto"),
+    ("/;", "Camp"),
+    ("/#", "Digi"),
 ];
-/// The usual paths; any other path can be typed.
-const PATHS: [(&str, &str); 5] = [
-    ("WIDE1-1,WIDE2-1", "Mobile"),
-    ("WIDE1-1", "1 hop"),
-    ("WIDE2-1", "Fixed"),
-    ("WIDE2-2", "2 hops"),
-    ("", "Direct"),
-];
+/// The radio's paths, by `apath` (aprs.c `pathPresets`); "" is Direct.
+const PATHS: [&str; 5] = ["WIDE1-1", "WIDE1-1,WIDE2-1", "WIDE2-1", "ARISS", ""];
+/// The radio keeps at most this many characters of comment (`acmt`).
+const COMMENT_MAX: usize = 15;
+/// A value sent with `@s` beats the radio's for this long; then `@g`, and the radio's wins.
+const HOLD: Duration = Duration::from_secs(2);
+/// A queued frame the radio has not keyed in this long was dropped
+/// (OpMode_APRS.cpp CSMA_GIVEUP_MS is 30 s; the info comes once a second).
+const ON_AIR: Duration = Duration::from_secs(35);
 
 // ---------- pure functions ----------
 
@@ -203,9 +209,11 @@ fn check_symbol(s: &str) -> Result<(char, char), String> {
     }
 }
 
-/// Uncompressed position report `!DDMM.mmN/DDDMM.mmE[comment`, symbol
-/// table and code from the two characters of `symbol`. 0, 0 means "not set".
-pub fn position(lat: f64, lon: f64, symbol: &str, comment: &str) -> Result<String, String> {
+/// Position report with a UTC timestamp, `/HHMMSShDDMM.mmN/DDDMM.mmE[comment`
+/// (APRS 1.01, no messaging: the app does not ack), symbol table and code
+/// from the two characters of `symbol`. 0, 0 means "not set". The time makes
+/// each press a new packet: digipeaters and APRS-IS drop a copy within 30 s.
+pub fn position(lat: f64, lon: f64, symbol: &str, comment: &str, (h, m, s): (u32, u32, u32)) -> Result<String, String> {
     if lat == 0.0 && lon == 0.0 {
         return Err("position not set".into());
     }
@@ -219,7 +227,101 @@ pub fn position(lat: f64, lon: f64, symbol: &str, comment: &str) -> Result<Strin
         format!("{:0width$}{:02}.{:02}{hemi}", h / 6000, h % 6000 / 100, h % 100)
     };
     let comment: String = comment.chars().take(43).collect(); // the spec's limit after a position
-    Ok(format!("!{}{table}{}{code}{comment}", dm(lat, 2, 'N', 'S'), dm(lon, 3, 'E', 'W')))
+    Ok(format!("/{h:02}{m:02}{s:02}h{}{table}{}{code}{comment}", dm(lat, 2, 'N', 'S'), dm(lon, 3, 'E', 'W')))
+}
+
+/// Degrees to the 4 decimals the radio keeps (`alat` / `alon` are 1/10000 degree).
+fn round4(v: f64) -> f64 {
+    (v * 1e4).round() / 1e4
+}
+
+/// What the radio takes as a comment: printable ASCII, at most 15.
+fn clean_comment(s: &str) -> String {
+    s.chars().filter(|c| (' '..='~').contains(c)).take(COMMENT_MAX).collect()
+}
+
+/// The radio's `call` and `assid` as `CALL-SSID`, as aprs.c `resolveSsid()`
+/// means it: SSID 0 is the default -7 unless `call` holds one, 1-15 that
+/// SSID, 16 none. A `call` that is no APRS callsign comes back as it is.
+fn radio_call(call: &str, assid: i64) -> String {
+    let Ok((base, own)) = parse_call(call) else { return call.trim().to_string() };
+    let ssid = match assid {
+        0 if call.contains('-') => own,
+        1..=15 => assid as u8,
+        16 => 0,
+        _ => 7,
+    };
+    if ssid == 0 { base } else { format!("{base}-{ssid}") }
+}
+
+/// The radio's APRS settings in a settings packet into `cfg`, except the
+/// groups `keep` holds (a change of ours the radio has not taken yet).
+fn from_radio(cfg: &mut Config, f: &Fields, keep: impl Fn(&str) -> bool) {
+    let num = |k: &str| f.get(k).and_then(|v| v.parse::<i64>().ok());
+    if !keep("call")
+        && let (Some(c), Some(s)) = (f.get("call"), num("assid"))
+    {
+        cfg.callsign = radio_call(c, s);
+    }
+    if !keep("alat")
+        && let (Some(a), Some(o)) = (num("alat"), num("alon"))
+    {
+        (cfg.lat, cfg.lon) = (a as f64 / 1e4, o as f64 / 1e4);
+    }
+    if !keep("asym")
+        && let Some(s) = num("asym").and_then(|i| SYMBOLS.get(usize::try_from(i).ok()?))
+    {
+        cfg.symbol = s.0.into();
+    }
+    if !keep("apath")
+        && let Some(p) = num("apath").and_then(|i| PATHS.get(usize::try_from(i).ok()?))
+    {
+        cfg.path = p.to_string();
+    }
+    if !keep("acmt")
+        && let Some(c) = f.get("acmt")
+    {
+        cfg.comment = c.clone();
+    }
+}
+
+/// The `@s` lines that put a group of `cfg` on the radio, `cfg` tidied to
+/// what the radio keeps; none when the value cannot go. The callsign goes
+/// without SSID, the SSID as `assid` (16: none).
+fn to_radio(cfg: &mut Config, group: &str) -> Vec<String> {
+    match group {
+        "call" => match parse_call(&cfg.callsign) {
+            Ok((base, ssid)) if base != "N0CALL" => {
+                cfg.callsign = if ssid == 0 { base.clone() } else { format!("{base}-{ssid}") };
+                vec![format!("@s call {base}"), format!("@s assid {}", if ssid == 0 { 16 } else { ssid })]
+            }
+            _ => vec![],
+        },
+        "alat" => {
+            (cfg.lat, cfg.lon) = (round4(cfg.lat), round4(cfg.lon));
+            let e4 = |v: f64| (v * 1e4).round() as i32;
+            vec![format!("@s alat {}", e4(cfg.lat)), format!("@s alon {}", e4(cfg.lon))]
+        }
+        "asym" => SYMBOLS.iter().position(|s| s.0 == cfg.symbol).map(|i| vec![format!("@s asym {i}")]).unwrap_or_default(),
+        "apath" => PATHS.iter().position(|p| *p == cfg.path).map(|i| vec![format!("@s apath {i}")]).unwrap_or_default(),
+        "acmt" => {
+            cfg.comment = clean_comment(&cfg.comment);
+            vec![format!("@s acmt {}", cfg.comment)] // empty clears it: the value is the rest of the line
+        }
+        _ => vec![],
+    }
+}
+
+/// A saved Config from an older version, made one the radio can take.
+fn normalise(mut cfg: Config) -> Config {
+    if !SYMBOLS.iter().any(|s| s.0 == cfg.symbol) {
+        cfg.symbol = SYMBOLS[0].0.into();
+    }
+    let path = cfg.path.replace(' ', "").to_uppercase();
+    cfg.path = if PATHS.contains(&path.as_str()) { path } else { PATHS[1].into() };
+    cfg.comment = clean_comment(&cfg.comment);
+    (cfg.lat, cfg.lon) = (round4(cfg.lat), round4(cfg.lon));
+    cfg
 }
 
 pub fn status(text: &str) -> String {
@@ -375,7 +477,7 @@ fn logresp(line: &str) -> Option<bool> {
 /// The radio's last `@x` result in words.
 fn ax_words(ax: &str) -> &str {
     match ax {
-        "ok" => "accepted, transmitting",
+        "ok" => "accepted, waiting for a clear channel to transmit",
         "off" => "refused: APRS mode is off",
         "band" => "refused: frequency outside the amateur bands",
         "full" => "refused: queue full",
@@ -494,7 +596,8 @@ fn is_run(server: &str, login: String, from_ui: &Receiver<String>, say: &dyn Fn(
 
 // ---------- the tab ----------
 
-/// Saved between runs (callsign, passcode, server, position...).
+/// Saved between runs (callsign, passcode, server, position...). The
+/// station fields are the radio's own while it is connected.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
@@ -590,6 +693,20 @@ pub struct AprsTab {
     map_shown: bool,
     /// "Set home" is armed: the next click on the map is the position
     picking: bool,
+    /// Station groups changed here: `None` not sent yet, `Some` sent at
+    /// (the radio's value for them waits until HOLD has passed)
+    edits: Vec<(&'static str, Option<Instant>)>,
+    /// The group whose editor is in use (focused, dragged): not sent yet
+    busy: Option<&'static str>,
+    /// The first settings packet since Connect has been seen
+    synced: bool,
+    /// Frames the radio accepted and has not keyed yet, and since when
+    owed: u64,
+    owed_at: Instant,
+    /// The Radio card's "Last send": what became of the last frame
+    last_send: (String, Color32),
+    /// The tab's Turn off was pressed: APRS mode going off is expected
+    asked_off: bool,
 }
 
 impl AprsTab {
@@ -599,7 +716,7 @@ impl AprsTab {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         Self {
-            cfg,
+            cfg: normalise(cfg),
             info: Fields::new(),
             last_seq: None,
             queue: VecDeque::new(),
@@ -618,7 +735,41 @@ impl AprsTab {
             map: crate::map::Map::new(),
             map_shown: false,
             picking: false,
+            edits: Vec::new(),
+            busy: None,
+            synced: false,
+            owed: 0,
+            owed_at: Instant::now(),
+            last_send: ("none yet".into(), MUTED),
+            asked_off: false,
         }
+    }
+
+    /// A Station group was changed here: it goes to the radio once its editor is let go.
+    fn mark(&mut self, group: &'static str) {
+        self.edits.retain(|e| e.0 != group);
+        self.edits.push((group, None));
+    }
+
+    /// Put a Station group on the radio if the value can go. Not connected:
+    /// the change stays marked and goes over on Connect.
+    fn push(&mut self, link: Option<&Link>, group: &'static str) {
+        let lines = to_radio(&mut self.cfg, group);
+        let Some(link) = link else { return };
+        self.edits.retain(|e| e.0 != group);
+        if lines.is_empty() {
+            return;
+        }
+        for l in &lines {
+            link.send(l);
+        }
+        self.edits.push((group, Some(Instant::now())));
+    }
+
+    /// A line about the radio's transmit, also shown as the Radio card's "Last send".
+    fn tx_log(&mut self, text: String, state: &str, colour: Color32) {
+        self.last_send = (state.into(), colour);
+        self.log("TX", text);
     }
 
     /// Home (my position), if set.
@@ -634,7 +785,10 @@ impl AprsTab {
         if self.cfg.callsign.trim().is_empty() {
             return Err("set your callsign first".into());
         }
-        check_call(&self.cfg.callsign)
+        match check_call(&self.cfg.callsign)? {
+            c if c.split('-').next() == Some("N0CALL") => Err("N0CALL is a placeholder: set your callsign".into()),
+            c => Ok(c),
+        }
     }
 
     fn axn(&self) -> Option<u64> {
@@ -715,7 +869,26 @@ impl AprsTab {
                     self.gated += 1;
                 }
             }
+            Event::Settings(f) => {
+                // First packet since Connect: the radio wins, but where it has
+                // no callsign or no position and the tab has, the tab's goes over
+                if !self.synced {
+                    self.synced = true;
+                    let no_call = f.get("call").is_some_and(|c| parse_call(c).map_or(c.trim().is_empty(), |(b, _)| b == "N0CALL"));
+                    if no_call && self.call().is_ok() {
+                        self.mark("call");
+                    }
+                    let zero = |k| f.get(k).map(String::as_str) == Some("0");
+                    if zero("alat") && zero("alon") && self.home().is_some() {
+                        self.mark("alat");
+                    }
+                }
+                let edits = &self.edits;
+                from_radio(&mut self.cfg, f, |g| edits.iter().any(|e| e.0 == g && e.1.is_none_or(|t| t.elapsed() < HOLD)));
+            }
             Event::Info(f) => {
+                let atx = |i: &Fields| i.get("atx").and_then(|v| v.parse::<u64>().ok());
+                let (was_on, atx_was) = (self.info.get("aprs").is_some_and(|v| v == "1"), atx(&self.info));
                 self.info.extend(f.iter().map(|(k, v)| (k.clone(), v.clone())));
                 let axn = self.axn();
                 let mut result = None;
@@ -732,7 +905,47 @@ impl AprsTab {
                 }
                 if let Some(ax) = result {
                     self.pending = None;
-                    self.log("TX", format!("radio: {}", ax_words(&ax)));
+                    if ax == "ok" {
+                        // Queued only: it waits for a clear channel, atx says when it is keyed
+                        if self.owed == 0 {
+                            self.owed_at = Instant::now(); // a later frame does not restart the first one's wait
+                        }
+                        self.owed += 1;
+                    }
+                    self.tx_log(format!("radio: {}", ax_words(&ax)), ax_words(&ax), WARN);
+                }
+                // ponytail: a rise is put to our frames first; the radio's own
+                // beacon keyed while ours waits is taken for ours. Fine for a log.
+                if let (Some(a), Some(b)) = (atx_was, atx(&self.info))
+                    && b > a
+                {
+                    let ours = (b - a).min(self.owed);
+                    self.owed -= ours;
+                    self.owed_at = Instant::now(); // the next queued frame's 30 s start now
+                    if ours > 0 {
+                        self.tx_log("radio: transmitted, the frame is on the air".into(), "on the air", OK);
+                    }
+                    if b - a > ours {
+                        self.log("TX", format!("radio: transmitted {} frame(s) of its own (its beacon or a message ack)", b - a - ours));
+                    }
+                }
+                let on = self.info.get("aprs").is_some_and(|v| v == "1");
+                if was_on && !on {
+                    if !self.asked_off {
+                        self.log(
+                            "TX",
+                            "radio: APRS mode went off on the radio: a key, PTT or low battery takes it off its APRS screens. \
+                             Turn it on again to send"
+                                .into(),
+                        );
+                    }
+                    if self.owed > 0 {
+                        let n = std::mem::take(&mut self.owed);
+                        self.tx_log(format!("radio: {n} frame(s) waiting to transmit are gone, NOT transmitted"), "NOT transmitted: APRS mode off", ERR);
+                    }
+                }
+                if !on {
+                    self.asked_off = false;
                 }
             }
             _ => {}
@@ -744,15 +957,29 @@ impl AprsTab {
     /// (its UART is polled and can drop characters).
     pub fn tick(&mut self, link: Option<&Link>) {
         self.poll_is();
+        // Station changes go to the radio once their editor is let go (on Connect if not connected)
+        let ready: Vec<_> = self.edits.iter().filter(|e| e.1.is_none() && Some(e.0) != self.busy).map(|e| e.0).collect();
+        for g in ready {
+            self.push(link, g);
+        }
+        self.busy = None; // the Station card sets it again while shown
         let Some(link) = link else {
             // Disconnected (by the button or the cable): nothing is left to send to
             if self.pending.is_some() || !self.queue.is_empty() {
-                self.log("TX", "radio disconnected, not sent".into());
+                self.tx_log("radio disconnected, not sent".into(), "not sent: radio disconnected", ERR);
+            }
+            if self.owed > 0 {
+                let n = std::mem::take(&mut self.owed);
+                let text = format!("radio disconnected: {n} frame(s) were waiting for a clear channel; whether they went out is not known");
+                self.tx_log(text, "unknown: radio disconnected", WARN);
             }
             self.pending = None;
             self.queue.clear();
             self.info.clear();
             self.last_seq = None;
+            self.edits.retain(|e| e.1.is_none());
+            self.synced = false;
+            self.asked_off = false;
             return;
         };
         if let Some(p) = &self.pending
@@ -760,8 +987,9 @@ impl AprsTab {
         {
             let p = self.pending.take().unwrap();
             if p.tries >= TRIES {
-                self.log("TX", "radio: no answer, not sent".into());
+                self.tx_log(format!("radio: no answer after {TRIES} tries, not sent"), "not sent: no answer from the radio", ERR);
             } else {
+                self.log("TX", format!("radio: no answer yet, sending the frame again (try {} of {TRIES})", p.tries + 1));
                 self.radio_send(link, p.frame, p.tries);
             }
         }
@@ -769,6 +997,21 @@ impl AprsTab {
             && let Some(f) = self.queue.pop_front()
         {
             self.radio_send(link, f, 0);
+        }
+        if self.owed > 0 && self.owed_at.elapsed() > ON_AIR {
+            self.owed -= 1;
+            self.owed_at = Instant::now();
+            // Dropped frames are not in the info packet: this is a deduction from atx
+            let text = "radio: no transmit seen for 35 s, so probably NOT transmitted: no clear channel for 30 s \
+                        (a signal above the squelch level; a higher squelch setting raises that level), \
+                        or transmit is disabled. The radio's screen says \"Ch busy - dropped\" when it drops a frame";
+            self.tx_log(text.into(), "probably NOT transmitted: channel busy", ERR);
+        }
+        // A change the radio had time to take: ask, and its answer wins
+        let n = self.edits.len();
+        self.edits.retain(|e| e.1.is_none_or(|t| t.elapsed() < HOLD));
+        if self.edits.len() < n {
+            link.send("@g");
         }
     }
 
@@ -829,7 +1072,11 @@ impl AprsTab {
         if self.cfg.via_rf {
             match self.rf_ready(link).map_err(String::from).and_then(|_| ax25_frame(&call, TOCALL, &self.cfg.path, info.as_bytes())) {
                 Ok(f) => {
-                    self.log("TX", format!("{} (radio)", tnc2(&f).unwrap_or_default()));
+                    let text = tnc2(&f).unwrap_or_default();
+                    match self.queue.len() + usize::from(self.pending.is_some()) {
+                        0 => self.log("TX", format!("{text} (radio)")),
+                        n => self.log("TX", format!("{text} (radio, queued here behind {n} frame(s) the radio has not confirmed)")),
+                    }
                     self.queue.push_back(f);
                 }
                 Err(e) => self.log("TX", format!("not sent by radio: {e}")),
@@ -849,7 +1096,7 @@ impl AprsTab {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, link: Option<&Link>) {
-        if self.pending.is_some() || !self.queue.is_empty() {
+        if self.pending.is_some() || !self.queue.is_empty() || !self.edits.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(300));
         }
         // Cards on top, the log below with the height left (never under LOG_MIN):
@@ -862,7 +1109,7 @@ impl AprsTab {
             s.button_padding.y = 3.0;
             let top = ui.cursor().top();
             ui.columns_const::<2, _>(|[left, right]| {
-                self.station_card(left);
+                self.station_card(left, link.is_some());
                 self.send_card(left, link);
                 self.radio_card(right, link);
                 self.internet_card(right);
@@ -872,13 +1119,27 @@ impl AprsTab {
         });
     }
 
-    fn station_card(&mut self, ui: &mut egui::Ui) {
+    /// The radio's own APRS settings: a change is marked here and sent by tick() once let go.
+    fn station_card(&mut self, ui: &mut egui::Ui, connected: bool) {
+        let (symbol, path) = (self.cfg.symbol.clone(), self.cfg.path.clone());
+        let mut changed = Vec::new();
+        let mut busy = None;
+        let mut watch = |r: egui::Response, group: &'static str| {
+            if r.changed() {
+                changed.push(group);
+            }
+            if r.has_focus() || r.dragged() {
+                busy = Some(group);
+            }
+            r
+        };
         crate::card(ui, "Station", |ui| {
             let w = (ui.available_width() - LABEL_W - 12.0).max(120.0); // editor column
             form(ui, "aprs_station", |ui| {
                 ui.label("Callsign");
                 ui.horizontal(|ui| {
-                    ui.add(TextEdit::singleline(&mut self.cfg.callsign).hint_text("CALL-SSID").desired_width(110.0));
+                    let r = ui.add(TextEdit::singleline(&mut self.cfg.callsign).char_limit(9).hint_text("CALL-SSID").desired_width(110.0));
+                    watch(r, "call").on_hover_text("CALL-SSID. Without -SSID the radio's SSID becomes None");
                     match self.call() {
                         Ok(c) => {
                             ui.hyperlink_to("aprs.fi", format!("https://aprs.fi/#!call=a%2F{c}"))
@@ -901,8 +1162,8 @@ impl AprsTab {
                         (&mut self.cfg.lat, 90.0, "Latitude, decimal degrees: south is negative"),
                         (&mut self.cfg.lon, 180.0, "Longitude, decimal degrees: west is negative"),
                     ] {
-                        let d = egui::DragValue::new(v).range(-max..=max).speed(0.0001).max_decimals(5).suffix("°");
-                        ui.add(d).on_hover_text(hint);
+                        let d = egui::DragValue::new(v).range(-max..=max).speed(0.0001).max_decimals(4).suffix("°");
+                        watch(ui.add(d), "alat").on_hover_text(hint);
                     }
                     if ui.small_button("Map").on_hover_text("Pick the position on the map below").clicked() {
                         self.cfg.map = true;
@@ -915,45 +1176,46 @@ impl AprsTab {
                 ui.end_row();
 
                 ui.label("Symbol");
-                ui.horizontal(|ui| {
-                    let name = SYMBOLS.iter().find(|s| s.0 == self.cfg.symbol).map_or("Other", |s| s.1);
-                    egui::ComboBox::from_id_salt("aprs_symbol").selected_text(name).width(96.0).show_ui(ui, |ui| {
-                        for (code, name) in SYMBOLS {
-                            ui.selectable_value(&mut self.cfg.symbol, code.to_string(), format!("{name}   {code}"));
-                        }
-                    });
-                    ui.add(TextEdit::singleline(&mut self.cfg.symbol).char_limit(2).desired_width(36.0))
-                        .on_hover_text("Any APRS symbol: table (/ or \\) then code");
-                    if let Err(e) = check_symbol(&self.cfg.symbol) {
-                        ui.label(RichText::new("invalid").color(ERR).small()).on_hover_text(e);
+                let name = SYMBOLS.iter().find(|s| s.0 == self.cfg.symbol).map_or("?", |s| s.1);
+                let text = format!("{name}   {}", self.cfg.symbol);
+                egui::ComboBox::from_id_salt("aprs_symbol").selected_text(text).width(w.min(150.0)).show_ui(ui, |ui| {
+                    for (code, name) in SYMBOLS {
+                        ui.selectable_value(&mut self.cfg.symbol, code.to_string(), format!("{name}   {code}"));
                     }
                 });
                 ui.end_row();
 
                 ui.label("Path");
-                ui.horizontal(|ui| {
-                    let name = PATHS.iter().find(|p| p.0 == self.cfg.path.trim()).map_or("Custom", |p| p.1);
-                    // A narrow window keeps the path readable: the pick list shows only its arrow
-                    let (name, combo_w) = if w < 300.0 { ("", 8.0) } else { (name, 96.0) };
-                    egui::ComboBox::from_id_salt("aprs_path").selected_text(name).width(combo_w).show_ui(ui, |ui| {
-                        for (path, name) in PATHS {
-                            let text = if path.is_empty() { name.to_string() } else { format!("{name}   {path}") };
-                            ui.selectable_value(&mut self.cfg.path, path.to_string(), text);
-                        }
-                    });
-                    ui.add(TextEdit::singleline(&mut self.cfg.path).hint_text("direct").desired_width((w - combo_w - 32.0).max(80.0)))
-                        .on_hover_text("Digipeaters for what the radio sends, comma-separated");
+                let name = |p: &str| if p.is_empty() { "Direct (no digipeater)".to_string() } else { p.to_string() };
+                egui::ComboBox::from_id_salt("aprs_path").selected_text(name(&self.cfg.path)).width(w.min(180.0)).show_ui(ui, |ui| {
+                    for path in PATHS {
+                        ui.selectable_value(&mut self.cfg.path, path.to_string(), name(path));
+                    }
                 });
                 ui.end_row();
 
                 ui.label("Comment");
-                ui.add(TextEdit::singleline(&mut self.cfg.comment).char_limit(43).hint_text("sent with the position").desired_width(w));
+                let r = ui.add(TextEdit::singleline(&mut self.cfg.comment).char_limit(COMMENT_MAX).hint_text("sent with the position").desired_width(w));
+                watch(r, "acmt").on_hover_text("At most 15 characters, plain ASCII: what the radio keeps");
                 ui.end_row();
             });
-            if let Err(e) = check_path(&self.cfg.path) {
-                ui.label(RichText::new(e).color(ERR).small());
-            }
+            let note = match connected {
+                true => "The radio's own APRS settings: a change is saved in the radio.",
+                false => "Kept here. A change made now goes to the radio on Connect.",
+            };
+            ui.label(RichText::new(note).color(MUTED).small());
         });
+        // A pick in the radio's lists is a finished change
+        if self.cfg.symbol != symbol {
+            changed.push("asym");
+        }
+        if self.cfg.path != path {
+            changed.push("apath");
+        }
+        for g in changed {
+            self.mark(g);
+        }
+        self.busy = busy;
     }
 
     fn send_card(&mut self, ui: &mut egui::Ui, link: Option<&Link>) {
@@ -967,7 +1229,8 @@ impl AprsTab {
             });
             let w = (ui.available_width() - LABEL_W - 12.0).max(160.0);
             let block = self.send_block(link);
-            let pos = position(self.cfg.lat, self.cfg.lon, &self.cfg.symbol, &self.cfg.comment);
+            let (_, _, _, h, m, s) = crate::utc_now();
+            let pos = position(self.cfg.lat, self.cfg.lon, &self.cfg.symbol, &self.cfg.comment, (h, m, s));
             let msg = message(&self.msg_to, &self.msg_text, self.msg_id % 99999 + 1);
             // A send button: enabled only when it can go somewhere, saying why not on hover
             let mut send = |ui: &mut egui::Ui, text: &str, what: Result<String, String>| {
@@ -981,9 +1244,10 @@ impl AprsTab {
                 ui.label("Position");
                 ui.horizontal(|ui| {
                     send(ui, "Send position", pos.clone());
+                    // The time as its format: a preview that does not tick every second
                     let (text, colour) = match &pos {
-                        Ok(p) => (p.as_str(), MUTED),
-                        Err(e) => (e.as_str(), WARN),
+                        Ok(p) => (format!("/HHMMSSh{}", &p[8..]), MUTED),
+                        Err(e) => (e.clone(), WARN),
                     };
                     ui.add(egui::Label::new(RichText::new(text).color(colour).small()).truncate());
                 });
@@ -1014,11 +1278,11 @@ impl AprsTab {
                 None => {
                     let mut to = Vec::new();
                     if self.cfg.via_rf && self.rf_ready(link).is_ok() {
-                        let path = match self.cfg.path.trim() {
+                        let path = match self.cfg.path.as_str() {
                             "" => "direct".to_string(),
                             p => format!("via {p}"),
                         };
-                        to.push(format!("transmitted by the radio on {} MHz, {path}", self.mhz()));
+                        to.push(format!("transmitted by the radio on {} MHz once the channel is clear, {path}", self.mhz()));
                     }
                     if self.cfg.via_is && self.is_ready().is_ok() {
                         to.push("sent to APRS-IS".into());
@@ -1064,9 +1328,11 @@ impl AprsTab {
                     if on == Some("1") {
                         if ui.button("Turn off").clicked() {
                             link.send("@A 0");
+                            self.asked_off = true;
                         }
                     } else if ui.add(crate::primary("Turn on")).on_hover_text(hint).clicked() {
                         link.send("@A 1");
+                        self.asked_off = false;
                     }
                 });
             });
@@ -1077,16 +1343,14 @@ impl AprsTab {
                 ui.label(format!("{} MHz", self.mhz()));
                 ui.end_row();
                 muted(ui, "Frames");
-                ui.label(format!("{} heard, {} sent", get("arx"), get("atx")));
+                ui.label(format!("{} heard, {} transmitted", get("arx"), get("atx")));
                 ui.end_row();
                 muted(ui, "Last send");
-                let ax = self.info.get("ax").map_or("", String::as_str);
-                let colour = match ax {
-                    "ok" => OK,
-                    "" => MUTED,
-                    _ => WARN,
+                let (text, colour) = match self.owed {
+                    0 => (self.last_send.0.clone(), self.last_send.1),
+                    n => (format!("queued in the radio ({n}), waiting for a clear channel"), WARN),
                 };
-                ui.label(RichText::new(ax_words(ax)).color(colour));
+                ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
                 ui.end_row();
             });
         });
@@ -1203,7 +1467,7 @@ impl AprsTab {
     /// The log / map card, `h` high in all (it sits in a scroll area: heights are given, not taken).
     fn log_card(&mut self, ui: &mut egui::Ui, h: f32) {
         crate::card(ui, "", |ui| {
-            let inner = h - 2.0 * 13.0 - 4.0; // card margins, stroke, space after it
+            let inner = h - 2.0 * 13.0 - 8.0; // card margins, stroke, item spacing and space after it
             let bottom = ui.cursor().top() + inner;
             ui.set_min_height(inner);
             ui.horizontal(|ui| {
@@ -1270,7 +1534,11 @@ impl AprsTab {
     fn map_header(&mut self, ui: &mut egui::Ui) {
         let text = match self.picking {
             true => RichText::new("Click the map to set home").color(WARN),
-            false => RichText::new(format!("{} stations", self.stations.len())).color(MUTED),
+            false => RichText::new(match self.stations.len() {
+                1 => "1 station".to_string(),
+                n => format!("{n} stations"),
+            })
+            .color(MUTED),
         };
         ui.label(text.small());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1309,7 +1577,7 @@ impl AprsTab {
             }
         }
         let label = self.call().unwrap_or_else(|_| "Home".into());
-        let home_hover = format!("Home: {:.5}, {:.5}", self.cfg.lat, self.cfg.lon);
+        let home_hover = format!("Home: {:.4}, {:.4}", self.cfg.lat, self.cfg.lon);
         let mut markers: Vec<Marker> = self
             .stations
             .iter()
@@ -1322,10 +1590,9 @@ impl AprsTab {
         if let Some((lat, lon)) = self.map.show(ui, size, &markers, self.picking)
             && self.picking
         {
-            let round = |v: f64| (v * 1e5).round() / 1e5;
-            self.cfg.lat = round(lat);
-            self.cfg.lon = round(lon);
+            (self.cfg.lat, self.cfg.lon) = (round4(lat), round4(lon));
             self.picking = false;
+            self.mark("alat");
         }
     }
 }
@@ -1350,15 +1617,15 @@ mod tests {
     #[test]
     fn aprs_pure_functions() {
         // frame -> text -> frame
-        let mut f = ax25_frame("vk5urd-9", "APZ062", "WIDE1-1,WIDE2-1", b"!3455.71S/13836.04E[hi").unwrap();
+        let mut f = ax25_frame("mycall-9", "APZ062", "WIDE1-1,WIDE2-1", b"!3455.71S/13836.04E[hi").unwrap();
         let text = tnc2(&f).unwrap();
-        assert_eq!(text, "VK5URD-9>APZ062,WIDE1-1,WIDE2-1:!3455.71S/13836.04E[hi");
+        assert_eq!(text, "MYCALL-9>APZ062,WIDE1-1,WIDE2-1:!3455.71S/13836.04E[hi");
         let (src, rest) = text.split_once('>').unwrap();
         let (head, info) = rest.split_once(':').unwrap();
         let (dest, path) = head.split_once(',').unwrap();
         assert_eq!(ax25_frame(src, dest, path, info.as_bytes()).unwrap(), f);
         f[20] |= 0x80; // WIDE1-1 has repeated it
-        assert_eq!(tnc2(&f).unwrap(), "VK5URD-9>APZ062,WIDE1-1*,WIDE2-1:!3455.71S/13836.04E[hi");
+        assert_eq!(tnc2(&f).unwrap(), "MYCALL-9>APZ062,WIDE1-1*,WIDE2-1:!3455.71S/13836.04E[hi");
         // no path, and not a UI frame
         let g = ax25_frame("N0CALL", "APZ062", "", b">x").unwrap();
         assert_eq!(tnc2(&g).unwrap(), "N0CALL>APZ062:>x");
@@ -1371,21 +1638,26 @@ mod tests {
         }
         assert!(ax25_frame("N0CALL", "APZ062", "WIDE1-1*", b"").is_err());
         assert!(ax25_frame("N0CALL", "APZ062", "A,B,C,D,E,F,G,H,I", b"").is_err());
-        assert_eq!(check_call(" vk5urd-09 ").unwrap(), "VK5URD-9");
-        assert_eq!(check_call("vk5urd-0").unwrap(), "VK5URD");
+        assert_eq!(check_call(" mycall-09 ").unwrap(), "MYCALL-9");
+        assert_eq!(check_call("mycall-0").unwrap(), "MYCALL");
 
         assert_eq!(passcode("N0CALL"), 13023);
         assert_eq!(passcode("n0call-7"), 13023);
         assert!(passcode_ok("") && passcode_ok("13023") && !passcode_ok("-1") && !passcode_ok("abc"));
 
-        let pos = |lat, lon, sym| position(lat, lon, sym, "C62");
-        assert_eq!(pos(-34.9285, 138.6007, "/[").unwrap(), "!3455.71S/13836.04E[C62");
-        assert_eq!(position(51.5, -0.1278, "/>", "").unwrap(), "!5130.00N/00007.67W>");
-        assert_eq!(position(-0.99999, 0.0, "/[", "").unwrap(), "!0100.00S/00000.00E[");
-        assert_eq!(position(-0.000001, 10.0, "\\>", "").unwrap(), "!0000.00N\\01000.00E>");
+        let t = (9, 5, 7);
+        let pos = |lat, lon, sym| position(lat, lon, sym, "C62", t);
+        assert_eq!(pos(-34.9285, 138.6007, "/[").unwrap(), "/090507h3455.71S/13836.04E[C62");
+        assert_eq!(position(51.5, -0.1278, "/>", "", (23, 59, 0)).unwrap(), "/235900h5130.00N/00007.67W>");
+        assert_eq!(position(-0.99999, 0.0, "/[", "", t).unwrap(), "/090507h0100.00S/00000.00E[");
+        assert_eq!(position(-0.000001, 10.0, "\\>", "", t).unwrap(), "/090507h0000.00N\\01000.00E>");
         assert!(pos(0.0, 0.0, "/[").is_err());
         assert!(pos(1.0, 1.0, "/").is_err() && pos(1.0, 1.0, "x[").is_err() && pos(1.0, 1.0, "/[x").is_err());
-        assert_eq!(position(1.0, 1.0, "/[", &"x".repeat(50)).unwrap().len(), 20 + 43);
+        assert_eq!(position(1.0, 1.0, "/[", &"x".repeat(50), t).unwrap().len(), 27 + 43);
+        // and the map reads it back
+        let line = format!("MYCALL>APZ062:{}", pos(-34.9285, 138.6007, "/[").unwrap());
+        let (_, la, lo) = parse_position(&line).unwrap();
+        assert!((la + 34.9285).abs() < 1e-4 && (lo - 138.6007).abs() < 1e-4);
 
         assert_eq!(status("on air"), ">on air");
         assert_eq!(message("vk5abc", "hello", 7).unwrap(), ":VK5ABC   :hello{7");
@@ -1397,10 +1669,10 @@ mod tests {
         assert_eq!(logresp("# logresp N0CALL unverified, server T2TEST"), Some(false));
         assert_eq!(logresp("# aprsc 2.1"), None);
 
-        let me = "VK5URD-1";
+        let me = "MYCALL-1";
         assert_eq!(
             gate_line("N0CALL>APRS,WIDE1-1*:>hi\r", me).as_deref(),
-            Some("N0CALL>APRS,WIDE1-1*,qAR,VK5URD-1:>hi")
+            Some("N0CALL>APRS,WIDE1-1*,qAR,MYCALL-1:>hi")
         );
         assert_eq!(gate_line("N0CALL>APRS,TCPIP*:>hi", me), None);
         assert_eq!(gate_line("N0CALL>APRS,NOGATE:>hi", me), None);
@@ -1409,8 +1681,8 @@ mod tests {
         assert_eq!(gate_line("N0CALL>APRS:?APRS?", me), None);
         assert_eq!(gate_line("N0CALL>APRS:}X>Y,TCPIP,N0CALL*:>hi", me), None);
 
-        assert!(to_me("N0CALL>APZ062::VK5URD-1 :hi{1", me));
-        assert!(!to_me("N0CALL>APZ062::VK5URD   :hi{1", me));
+        assert!(to_me("N0CALL>APZ062::MYCALL-1 :hi{1", me));
+        assert!(!to_me("N0CALL>APZ062::MYCALL   :hi{1", me));
 
         // Positions. Spec (APRS 1.01) examples: plain 49°03.50' N 72°01.75' W
         let at = |line: &str| parse_position(line).map(|(n, la, lo)| (n, (la * 1e5).round() / 1e5, (lo * 1e5).round() / 1e5));
@@ -1440,5 +1712,51 @@ mod tests {
 
         assert_eq!(default_filter("N0CALL", 0.0, 0.0), "g/N0CALL");
         assert_eq!(default_filter("N0CALL", -34.9285, 138.6007), "g/N0CALL r/-34.93/138.60/50");
+    }
+
+    #[test]
+    fn station_settings_and_radio() {
+        // SSID: 0 is the default -7 unless the call holds one, 1-15 that one, 16 none
+        assert_eq!(radio_call("MYCALL", 0), "MYCALL-7");
+        assert_eq!(radio_call("mycall", 7), "MYCALL-7");
+        assert_eq!(radio_call("MYCALL", 16), "MYCALL");
+        assert_eq!(radio_call("MYCALL-5", 0), "MYCALL-5");
+        assert_eq!(radio_call("MYCALL-5", 3), "MYCALL-3");
+        assert_eq!(radio_call("MYCALL-5", 16), "MYCALL");
+        assert_eq!(radio_call("TOO/LONG", 0), "TOO/LONG"); // shown as it is, marked invalid
+
+        let f: Fields = [
+            ("call", "MYCALL"), ("assid", "9"), ("alat", "-349285"), ("alon", "1386007"),
+            ("asym", "5"), ("apath", "4"), ("acmt", "hello"), ("bri", "50"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut cfg = Config::default();
+        from_radio(&mut cfg, &f, |g| g == "acmt");
+        assert_eq!((cfg.callsign.as_str(), cfg.lat, cfg.lon), ("MYCALL-9", -34.9285, 138.6007));
+        assert_eq!((cfg.symbol.as_str(), cfg.path.as_str(), cfg.comment.as_str()), ("/<", "", ""));
+        // and back: what went in comes out
+        // The Station card's groups, each named by its first radio key
+        let lines: Vec<String> = ["call", "alat", "asym", "apath", "acmt"].iter().flat_map(|g| to_radio(&mut cfg, g)).collect();
+        assert_eq!(lines, ["@s call MYCALL", "@s assid 9", "@s alat -349285", "@s alon 1386007", "@s asym 5", "@s apath 4", "@s acmt "]);
+
+        cfg.callsign = "mycall".into();
+        cfg.comment = "a\tlong comment é with more".into();
+        (cfg.lat, cfg.lon) = (51.123456, -0.00004);
+        assert_eq!(to_radio(&mut cfg, "call"), ["@s call MYCALL", "@s assid 16"]);
+        assert_eq!(to_radio(&mut cfg, "acmt"), ["@s acmt along comment  "]);
+        assert_eq!(to_radio(&mut cfg, "alat"), ["@s alat 511235", "@s alon 0"]);
+        for bad in ["N0CALL-7", "", "TOO/LONG"] {
+            cfg.callsign = bad.into();
+            assert!(to_radio(&mut cfg, "call").is_empty(), "{bad}");
+        }
+
+        // An old saved config becomes one the radio can take
+        let old: Config = serde_json::from_str(r#"{"symbol":"/Y","path":"WIDE2-2","comment":"0123456789abcdefgh","lat":1.234567}"#).unwrap();
+        let cfg = normalise(old);
+        assert_eq!((cfg.symbol.as_str(), cfg.path.as_str(), cfg.comment.as_str(), cfg.lat), ("/[", "WIDE1-1,WIDE2-1", "0123456789abcde", 1.2346));
+        assert_eq!(normalise(serde_json::from_str(r#"{"path":"wide1-1, wide2-1"}"#).unwrap()).path, "WIDE1-1,WIDE2-1");
+        assert_eq!(normalise(serde_json::from_str(r#"{"path":""}"#).unwrap()).path, "");
     }
 }

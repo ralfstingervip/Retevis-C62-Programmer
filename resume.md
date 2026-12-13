@@ -3,24 +3,72 @@
 Where the project stands, so the next session can pick it up. Update at the end
 of every session. The spec and rules are in `CLAUDE.md`.
 
-## Status (2026-12-13, end of session 4)
+## Status (2026-12-13, end of session 6)
 
 Session 1 wrote the four tabs. Session 2 was a UI and fix-up pass. Session 3 was
 the first hardware session: Opus 5.5 subagents tested the PC link side on the
 owner's radio (COM18, firmware v2.1.0) with a HackRF One, and the project went to
 GitHub (`ralfstingervip/Retevis-C62-Programmer`, linked from the firmware repo's README).
-Session 4 added the map to the APRS tab (below).
-`cargo test` passes (9 tests + 1 ignored network test), `cargo build --release` is clean.
+Session 4 added the map to the APRS tab. Session 5 published release v0.1.0.
+Session 6 reworked the APRS tab after the owner's report (below); **nothing of
+session 6 has been run on the radio**.
+`cargo test` passes (10 tests + 1 ignored network test), `cargo build --release` is clean.
 
 | Area | Files | State |
 |---|---|---|
 | Window, look, port picker, tabs | `src/main.rs` | done |
-| PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** |
-| APRS over RF (RX and TX) | `src/aprs.rs` | **tested on the radio with the HackRF** |
+| PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** (session 3; the LF in front of each line is newer) |
+| APRS over RF (RX and TX) | `src/aprs.rs` | tested on the radio with the HackRF in session 3; the session 6 rework is NOT |
+| APRS station settings shared with the radio | `src/aprs.rs` | written, NOT tested on the radio |
 | APRS-IS login and gating | `src/aprs.rs` | written, NOT tested on the network |
 | APRS map | `src/map.rs`, `src/aprs.rs` | looked at with made-up stations; NOT tried with a mouse or live traffic |
 | Full backup (burn mode) + GitHub download | `src/burn.rs`, `src/flash.rs` | **tested on the radio** |
 | Flashing, restore, 64 KB backups | `src/burn.rs`, `src/flash.rs` | written, NOT tested on hardware |
+
+### What session 6 changed: the APRS tab (owner's report)
+
+The owner reported: the APRS tab's settings do not reach the radio's settings, and
+"Send position only works once, then stops working".
+
+- **Station card = the radio's own APRS settings.** Callsign + SSID (`call`, `assid`),
+  position (`alat`, `alon`, 4 decimals), symbol (`asym`, the radio's 8), path (`apath`,
+  the radio's 5) and comment (`acmt`, 15 characters). A settings packet fills the card;
+  a finished edit (pick, drag let go, focus lost, map click) goes back as `@s key value`
+  and beats the radio's value for 2 s, then `@g` and the radio's answer wins. First
+  packet after Connect: the radio wins, except a radio still on `N0CALL` or position
+  0,0 takes the tab's values. Not connected: the values are kept in the saved state,
+  and a field changed then goes to the radio on the next Connect of that run.
+  The free-text symbol and path boxes are gone. `N0CALL` is refused as a callsign.
+- **"Works once": not reproduced, no radio was used.** The firmware was read by two
+  agents and is clean for repeated `@x` sends. Three things can make a later send do
+  nothing, and the tab hid all three:
+  1. An identical packet inside 30 s is dropped by digipeaters and APRS-IS. "Send
+     position" now sends `/HHMMSSh...` (position with a UTC timestamp), so each press
+     is a new packet.
+  2. `ax=ok` only means queued. The radio waits for a clear channel (RSSI at or below
+     the squelch level, floor -97 dBm) and drops the frame after 30 s. The tab now
+     watches the info's `atx` (frames keyed) and logs "on the air" or, after 35 s,
+     "probably NOT transmitted" (dropped frames are not in the info packet, and the
+     radio's own beacon keyed meanwhile is counted as ours).
+  3. APRS mode ends when the radio leaves its APRS screens (a key, PTT, low battery).
+     The tab logs it when it was not its own Turn off.
+- `pclink.rs`: every command line goes out with an LF in front, which empties the
+  radio's line buffer of anything it picked up since the last line. `Link::open` no
+  longer sends its own lone LF.
+- Found in the firmware, not fixed (the firmware project is read-only from here):
+  `ui.c` passes `aprs_effectiveSsid(aprsSsid)` into functions that map the SSID again,
+  so SSID "None" (`assid` 16) beacons as -7 on the radio; and `aprs_setMyCall` /
+  `aprs_setPath` run only when APRS mode starts, so a callsign or path changed over
+  the PC link reaches the radio's own acks only after APRS mode is turned off and on.
+- If "works once" comes back: the log's `radio:` lines after the second press say
+  which of the three it is.
+- Checked by an independent review against the firmware source and by screenshots
+  (980x740 and 760x520, a port-less link and made-up events); the Symbol and Path
+  lists were not opened in that check.
+
+### Release v0.1.1 (2026-12-13, session 6)
+
+- The session 6 changes above, built as for v0.1.0 (see below).
 
 ### What session 4 added: the APRS map
 
@@ -99,6 +147,14 @@ Session 4 added the map to the APRS tab (below).
   line in progress is finished before the port closes (the radio would run it cut
   short); only printable ASCII is ever written; clearer "Connection lost" reasons.
 
+### Release v0.1.0 (2026-12-13, session 5)
+
+- GitHub release `v0.1.0` on commit `0f35445`, one asset: `c62-programmer-v0.1.0-windows-x64.exe`
+  (not code-signed). The notes say which parts are tested on the radio and which are not.
+- Build a release exe with `RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=C:\Users\user` and its
+  own `CARGO_TARGET_DIR`: otherwise the Windows user folder is readable inside the exe.
+- For the next release: raise `version` in `Cargo.toml` first, then `gh release create vX.Y.Z <exe>`.
+
 ## Hardware steps still open
 
 1. **Flash** (Download & flash, flash a file) and **restore**: every write path. A
@@ -108,6 +164,10 @@ Session 4 added the map to the APRS tab (below).
 4. Remote view on a screen that sends pixel packets (band scope sweep).
 5. **Map** with a mouse: wheel zooms without scrolling the page, drag, + / −, Set home
    by click, marker tooltips; then with live RF and APRS-IS traffic.
+6. **APRS tab, session 6**: change each Station field and see it in the radio's menu
+   and the Settings tab, and the other way round; Connect with the radio on `N0CALL` /
+   0,0; "Send position" several times in a row on 145.175 MHz and read the `radio:`
+   log lines (accepted, on the air, NOT transmitted); leave APRS mode with a key.
 
 RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APRS.
 
@@ -146,7 +206,9 @@ RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APR
 - Remote view: PC keyboard shortcuts, side-key combos, one-off long press,
   saving a screenshot, a view of the radio's debug text.
 - APRS: automatic beacons, message acks, internet-to-RF gating, digipeating,
-  APRS-IS auto-reconnect, log search / save.
+  APRS-IS auto-reconnect, log search / save, the radio's beacon message and interval
+  (`amsg`, `aint`) on the APRS tab (they are on the Settings tab), any symbol or path
+  outside the radio's lists, a "sending" mark on the send buttons.
 - Map: APRS symbol icons (stations are dots), tracks, station list, expiry of old
   stations, saved view, tile expiry, a filter-radius setting, positions inside
   third-party (`}`) packets.

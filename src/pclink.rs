@@ -58,10 +58,6 @@ impl Link {
         let stop2 = stop.clone();
         let thread = std::thread::spawn(move || run(serial, cmd_rx, ev_tx, stop2, ctx));
         let link = Link { commands, events, stop, thread: Some(thread) };
-        // A lone LF first: a glitch on the line (likely the port's first open
-        // after plug-in) marks the radio's command line bad until the next
-        // LF (pclink_cmd_c62.c); the first "@g" was lost that way once
-        link.send("");
         link.send("@g");
         link.send("@v");
         Ok(link)
@@ -89,9 +85,13 @@ impl Drop for Link {
 
 /// A command line as it goes on the wire: printable ASCII only, so never a
 /// 0x00 (it keys the transmitter) nor any other control byte, and no CR / LF
-/// inside; one LF at the end.
+/// inside; one LF at the end. And one LF in front: anything the radio's
+/// UART picked up since the last line (a glitch at plug-in, RF on the cable
+/// while it transmits) sits in its line buffer and would spoil this command;
+/// the LF throws it away (pclink_cmd_c62.c: an empty line does nothing).
 fn line_bytes(line: &str) -> Vec<u8> {
-    let mut v: Vec<u8> = line.bytes().filter(|b| (0x20..0x7F).contains(b)).collect();
+    let mut v = vec![b'\n'];
+    v.extend(line.bytes().filter(|b| (0x20..0x7F).contains(b)));
     v.push(b'\n');
     v
 }
@@ -370,15 +370,15 @@ mod tests {
         let mut bad = wire(4, b"bri=50");
         bad[9] ^= 0x01; // a payload bit, CRC now wrong
         stream.extend(bad);
-        stream.extend(wire(4, b"bri=60\tcall=VK5URD"));
+        stream.extend(wire(4, b"bri=60\tcall=MYCALL"));
 
         let evs = Demux::default().feed(&stream);
         assert_eq!(evs.len(), 3, "{evs:?}");
         assert!(matches!(&evs[0], Event::Log(l) if l == "hello radio"));
         assert!(matches!(&evs[1], Event::Status(f) if f["m"] == "F" && f["f"] == "145500000"));
-        assert!(matches!(&evs[2], Event::Settings(f) if f["bri"] == "60" && f["call"] == "VK5URD"));
+        assert!(matches!(&evs[2], Event::Settings(f) if f["bri"] == "60" && f["call"] == "MYCALL"));
 
-        assert_eq!(line_bytes("@s x\0y\r\né\t\x01\x7F\n"), b"@s xy\n");
-        assert_eq!(line_bytes("@x AB+/=~"), b"@x AB+/=~\n");
+        assert_eq!(line_bytes("@s x\0y\r\né\t\x01\x7F\n"), b"\n@s xy\n");
+        assert_eq!(line_bytes("@x AB+/=~"), b"\n@x AB+/=~\n");
     }
 }
