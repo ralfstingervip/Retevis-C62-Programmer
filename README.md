@@ -2,12 +2,21 @@
 
 A Windows desktop app for the **Retevis C62** handheld running
 [Ultra 62](https://github.com/ralfstingervip/Retevis-C62-Ultra62) firmware.
-One window, four tabs, one programming cable:
+One window, five tabs, one programming cable:
 
 1. **Flash & Backup** — download Ultra 62 from GitHub and flash it; back up and restore the radio's flash.
-2. **Settings** — read the radio's settings, change them, save / load them as a file.
-3. **APRS** — frames the radio hears are shown and can be gated to APRS-IS (aprs.fi); packets written in the app are transmitted by the radio. A map shows the stations heard and sets your home position.
-4. **Remote view** — live mirror of the radio's screen, with a keypad.
+2. **Settings** — read the radio's settings, change them, save / load them as a file. Includes Scan Resume and Scan Speed.
+3. **Channels** — the radio's channel list and its **Channel Zones** (20 zones x 100 channels) as a spreadsheet: dropdowns, copy / paste with Excel, CSV, read / write the radio.
+4. **APRS** — frames the radio hears are shown and can be gated to APRS-IS (aprs.fi); packets written in the app are transmitted by the radio. A map shows the stations heard and sets your home position.
+5. **Remote view** — live mirror of the radio's screen, with a keypad.
+
+## Firmware
+
+Version 0.3.0 is made for **Ultra 62 v2.4.0**
+([release](https://github.com/ralfstingervip/Retevis-C62-Ultra62/releases/tag/ultra62-v2.4.0)).
+**Flash v2.4.0 before you write zones.** Zones live at flash 0x380000; on older firmware
+that space holds saved calls, and writing zones there overwrites them. Scan Resume and
+Scan Speed also need v2.4.0.
 
 ## Build and run
 
@@ -25,6 +34,10 @@ Run it from the project folder: downloaded firmware goes to `firmware/`, radio b
   side key (below PTT), switch on, let go after a second. The screen stays dark.
   Make a full 4 MB backup first and keep it safe: it holds the calibration of your
   radio, which cannot be replaced.
+- **Channels** reads and writes the radio in burn mode too. Switch between the channel
+  list (0x2C0000) and **Zones** (0x380000, 20 named zones x 100 memory channels): open a
+  zone, rename it, clear it, import / export CSV. Writing needs a full backup first.
+  Switch the radio off and on after writing.
 - **Settings, APRS and Remote view** work with the radio switched on normally:
   pick the port, press **Connect**.
 - The app transmits only when you press a send button, with your callsign.

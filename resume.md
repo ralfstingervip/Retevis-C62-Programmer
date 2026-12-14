@@ -177,6 +177,11 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
   (980x740 and 760x520, a port-less link and made-up events); the Symbol and Path
   lists were not opened in that check.
 
+### Release v0.3.0 (2026-12-15, session 9)
+
+- The session 9 changes (Channel Zones, scan resume / speed) for Ultra 62 v2.4.0, built as for
+  v0.1.0 (see below). Pager (new in v2.4.0) has no PC-link keys, so the app has no Pager settings.
+
 ### Release v0.2.0 (2026-12-14, session 8)
 
 - The session 8 changes (Ultra 62 v2.2.1, Channels tab), built as for v0.1.0 (see below).
