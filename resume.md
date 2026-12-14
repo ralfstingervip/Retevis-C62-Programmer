@@ -3,6 +3,54 @@
 Where the project stands, so the next session can pick it up. Update at the end
 of every session. The spec and rules are in `CLAUDE.md`.
 
+## Status (2026-12-15, end of session 9)
+
+**Session 9: Channel Zones** (firmware feature, spec `..\20261207 Retevis C62\zones_design.md`,
+flash layout fixed there). One Opus 5.5 subagent. `cargo test` passes (13 tests + 1 ignored),
+release exe rebuilt. Nothing here was run on a radio; the firmware side was being written at
+the same time.
+
+- **`src/zones.rs`** (codec, no UI): the 192 KB region at 0x380000. Reads: per zone and the names
+  sector, the valid bank (magic, version, zone / slots, CRC-32) with the higher seq (serial
+  compare); no valid sector at all = "no zones". Writes: bank 0 with seq 1, bank 1 and the rest
+  0xFF, every zone written (empty slots all zero), the radio's current zone kept. A slot decodes
+  into a `chlist::Channel` with the channel list's field meanings (as `cps_io_builtin.c` maps a
+  list record), so the Channels sheet edits both; `Channel` got a `power` field (hundreds of mW;
+  the list's channels read as 50, the full power the radio gives them). M17 keeps its CAN byte
+  in `rxt`. An empty name is written as `145.17500`, as `memch_save()`. A DMR TX colour code that
+  differs from RX is kept (TX CC + 1 in `extra`; editing the CC in the sheet makes TX = RX). The
+  P25 site bit is dropped (zones have no sites).
+- **Fixture `assets/zones_test.bin`** (built by the codec, test `zones::tests`): Zone 1 "Analog":
+  slot 1 FM 145.175 TX CTCSS 88.5 25 kHz 5 W; slot 2 FM 439.125 / 434.125 RX D023N TX D754I
+  12.5 kHz 1 W RX only; slot 100 FM 146.5 CTCSS 254.1 both 2.5 W. Zone 2 "Digital": DMR 438.5 /
+  431.5 TG 505 CC 1 TS2 2.5 W; DMR private 3120001 (CC / TS not set); NXDN RAN 1 TG 300 LCN 7;
+  P25 NAC 293 TX TG 10; P25 NAC any RX only; YSF DG-ID 10 / TX 20; M17 CAN 5. Zone 20 "Last zone":
+  slot 1 TETRA 390 MHz, slot 50 D-STAR 145.375. Current zone 2 (byte 1).
+- **Channels tab**: a switch at the top, "Channel list (0x2C0000)" / "Zones (radio memory)". Zones:
+  zone dropdown ("2 Digital (7 used)"), name box (15 ASCII), the same sheet with 100 fixed slots
+  (empty slot = "+ Add"); columns as the list without DMR key / P25 site, plus Power (1 / 2.5 /
+  5 W, any 0.1-25.5 typed) and M17 CAN; TX MHz also for DMR. Tools: Clear / Move up / Move down;
+  Copy / Paste as tab-separated text (paste overwrites from the selected slot, else the first
+  empty one). Rows as text keep one column order (zones add Power and M17 CAN at the end), so
+  rows paste between the two views. Open (`.bin` 192 KB, a 4 MB backup's 0x380000 slice, CSV),
+  Save `.bin`, Export CSV (one file: Zone, Zone name, Slot, then the channel columns). Read /
+  Write in burn mode (192 KB) through the Flash tab's job runner; Write needs a full backup or
+  the tick, and no red cells. Zones saved across restarts (`zones` key, base64 image).
+- **Review (Opus 5.5, same session)** fixed: Shift-click past the end after switching views
+  (crash on Clear / Copy / Paste); DMR TX colour code lost on a read / write round trip; a Yes / No
+  confirm before writing zones (it replaces the radio's zones; on pre-zones firmware it erases
+  saved TETRA calls, nothing else); power 0 accepted on import; duplicate Zone / Slot CSV rows
+  reported; a CSV without Zone / Slot columns no longer empties the zones; names sector header
+  and 15-char names as `memch.c`. Left: an empty named zone loses its name in a CSV round trip;
+  paste overwrites occupied slots without asking.
+- **Settings tab**: `scanr` 0..6 shown Carrier, 2 s, 5 s, 10 s, 15 s, 30 s, Stop (new `Order` kind:
+  names by value, listed in another order); new `scansp` Fast / Normal / Slow. Both match
+  `pclink_settings_c62.c` as of this session (key count now 60).
+- **Flash tab** texts: the 0x2B0000 settings backup holds the old M1-M200 store (migrated once
+  into Zones 1 and 2); zones are only in a full backup.
+- Checked by one screenshot of the Zones view (fixture, zone 2) at the default size; dropdowns,
+  "+ Add", Copy / Paste not tried with a mouse.
+
 ## Status (2026-12-14, end of session 8)
 
 **Session 8: brought up to Ultra 62 v2.2.1, and a Channels tab.** Two Opus 5.5 subagents.
@@ -79,6 +127,7 @@ The owner reported it a second time. Two things were wrong:
 |---|---|---|
 | Window, look, port picker, tabs | `src/main.rs` | done |
 | Channels tab | `src/chlist.rs`, `src/channels.rs` | written (session 8), codec tested against `chlist.py`; Read / Write to radio NOT tested on hardware |
+| Zones (Channels tab) | `src/zones.rs`, `src/channels.rs` | written (session 9), codec tested against its own fixture only; NOT cross-checked with the firmware or website, NOT tested on hardware |
 | PC link, Settings, Remote view | `src/pclink.rs`, `src/settings.rs`, `src/remote.rs` | **tested on the radio** (session 3; the LF in front of each line in session 7, no command lost) |
 | APRS over RF (RX and TX) | `src/aprs.rs` | **tested on the radio** with the HackRF: RX in session 3, Send position on 145.175 MHz in session 7. Status and message sends, and the "APRS mode went off" line, not since session 6 |
 | APRS station settings shared with the radio | `src/aprs.rs` | radio to tab, and a radio on 0,0 taking the tab's position: seen in session 7. Editing each field: NOT tested |
@@ -227,6 +276,9 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
 
 ## Hardware steps still open
 
+00. **Session 9**: on firmware with zones, Zones Read from radio (after the radio migrated M1-M200),
+   edit, Write, power-cycle, see the zones and names on the radio; a zone saved on the radio then
+   Read again (bank 1 wins); `assets/zones_test.bin` written and shown right; Settings scan resume / speed.
 0. **Session 8**: Channels tab Read from radio, edit, Write, power-cycle and see the list; copy rows
    to Excel and back; the APRS frequency box; a Settings routing key changing the VFO.
 
@@ -280,7 +332,9 @@ RF rule from the owner: transmit only on 439.125 MHz, and on 145.175 MHz for APR
 
 ## Not built (on purpose — ask if wanted)
 
-- Channels tab: the M1-M200 memory channels (settings region), editing DMR contacts / P25
+- Zones: picking the radio's current zone, separate DMR RX / TX colour codes and M17 RX / TX CAN, a
+  per-slot P25 site, undo; reading the old M1-M200 store (the firmware migrates it).
+- Channels tab: editing DMR contacts / P25
   talkgroups / sites / TETRA lists, `.h` and CHIRP / RadioID CSV, new P25 sites, DMR key ID,
   undo, sorting, arrow-key moves between cells, a frozen row-number column. No M17 CAN or
   D-STAR columns: the channel record has no field for them.

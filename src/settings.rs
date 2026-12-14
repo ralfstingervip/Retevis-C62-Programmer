@@ -12,6 +12,8 @@ enum Kind {
     Num(i64, i64),
     /// Values 0, 1, 2 ... named
     Pick(&'static [&'static str]),
+    /// As Pick, listed in this order of values
+    Order(&'static [&'static str], &'static [usize]),
     /// Degrees, sent in 1/10000 degree; the limit in degrees
     Coord(f64),
     /// Printable ASCII text of at most this many characters
@@ -64,7 +66,9 @@ const GROUPS: &[(&str, &[Item])] = &[
             Pick(&["Off", "Classic", "Single", "Double", "Chirp", "Bloop", "Morse K", "Sweep", "Moto MDC"])),
         ("vox", "VOX level", "0 = off, 1 (loud voice) to 10 (sensitive)", Num(0, 10)),
         ("voxd", "VOX delay", "", Pick(&["0.5 s", "1 s", "1.5 s", "2 s", "3 s"])),
-        ("scanr", "Scan resume", "", Pick(&["Carrier", "Time", "Stop"])),
+        ("scanr", "Scan resume", "After stopping on a signal: go on when it ends, after a time, or stay",
+            Order(&["Carrier", "5 s", "Stop", "2 s", "10 s", "15 s", "30 s"], &[0, 3, 1, 4, 5, 6, 2])),
+        ("scansp", "Scan speed", "How long each channel is listened to: 90 / 250 / 500 ms", Pick(&["Fast", "Normal", "Slow"])),
         ("scanall", "Scan all modes", "Off: the current mode only", Check),
         ("hash", "# key while transmitting", "", Pick(&["DTMF #", "1750 Hz tone"])),
         ("fmsave", "Save FM calls", "", Check),
@@ -147,7 +151,7 @@ fn valid(key: &str, kind: &Kind, v: &str) -> bool {
     match kind {
         Check => v == "0" || v == "1",
         Num(min, max) => num.is_some_and(|n| (*min..=*max).contains(&n)),
-        Pick(names) => num.is_some_and(|n| (0..names.len() as i64).contains(&n)),
+        Pick(names) | Order(names, _) => num.is_some_and(|n| (0..names.len() as i64).contains(&n)),
         Coord(limit) => num.is_some_and(|n| n.abs() as f64 <= limit * 10000.0),
         // Printable ASCII, no tab; the callsign not empty
         Text(max) => {
@@ -159,7 +163,7 @@ fn valid(key: &str, kind: &Kind, v: &str) -> bool {
 /// A value as a person reads it: the name of a picked value
 fn shown(key: &str, v: &str) -> String {
     match (kind_of(key), v.parse::<usize>()) {
-        (Pick(names), Ok(i)) if i < names.len() => names[i].to_string(),
+        (Pick(names) | Order(names, _), Ok(i)) if i < names.len() => names[i].to_string(),
         _ => v.to_string(),
     }
 }
@@ -352,6 +356,14 @@ impl SettingsTab {
                     .changed()
                     .then(|| i.to_string())
             }
+            (Order(names, order), Some(n)) if (0..names.len() as i64).contains(&n) => {
+                let mut i = order.iter().position(|&v| v == n as usize).unwrap_or(0);
+                egui::ComboBox::from_id_salt(key)
+                    .width(EDIT_W)
+                    .show_index(ui, &mut i, order.len(), |i| names[order[i]])
+                    .changed()
+                    .then(|| order[i].to_string())
+            }
             (Num(min, max), Some(mut n)) => {
                 let r = ui.add_sized(size, egui::DragValue::new(&mut n).range(*min..=*max).update_while_editing(false));
                 *value = n.to_string();
@@ -479,7 +491,7 @@ mod tests {
         for (i, k) in keys.iter().enumerate() {
             assert!(!keys[..i].contains(k), "{k} twice");
         }
-        assert_eq!(keys.len() + DEAD.len(), 59); // pclink_settings_c62.c: 56 items, call, meta, acmt
+        assert_eq!(keys.len() + DEAD.len(), 60); // pclink_settings_c62.c: 57 items, call, meta, acmt
         assert!(valid("bri", kind_of("bri"), "5") && !valid("bri", kind_of("bri"), "4"));
         assert!(valid("asym", kind_of("asym"), "7") && !valid("asym", kind_of("asym"), "8"));
         assert!(valid("alat", kind_of("alat"), "-900000") && !valid("alat", kind_of("alat"), "900001"));
@@ -487,5 +499,7 @@ mod tests {
         assert!(!valid("acmt", kind_of("acmt"), "a\tb") && !valid("acmt", kind_of("acmt"), "sixteen chars!!!"));
         assert!(valid("kbeep", kind_of("kbeep"), "1") && !valid("kbeep", kind_of("kbeep"), "2"));
         assert_eq!(shown("aint", "1"), "10 min");
+        assert!(valid("scanr", kind_of("scanr"), "6") && !valid("scanr", kind_of("scanr"), "7"));
+        assert_eq!(shown("scanr", "3"), "2 s");
     }
 }

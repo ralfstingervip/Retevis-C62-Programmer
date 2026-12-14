@@ -472,10 +472,10 @@ impl FlashTab {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let jobs = [
                         ("Full backup (4 MB)", "Full backup", 0, burn::FULL_SIZE, "c62-backup",
-                         "The whole flash (0x000000 to 0x3FFFFF): firmware, DSP, settings, channels and this radio's \
+                         "The whole flash (0x000000 to 0x3FFFFF): firmware, DSP, settings, channel list, zones and this radio's \
                           factory calibration, which cannot be replaced. Takes a few minutes."),
                         ("Settings", "Settings backup", burn::SETTINGS_ADDR, burn::REGION_SIZE, "c62-settings",
-                         "64 KB: settings and memory channels M1 to M200 (0x2B0000). Takes about 10 seconds."),
+                         "64 KB (0x2B0000): settings and the old store of memory channels M1 to M200, which firmware with zones moves once into Zones 1 and 2. The zones themselves (0x380000) are only in a full backup. Takes about 10 seconds."),
                         ("Calibration", "Calibration backup", burn::CALIBRATION_ADDR, burn::REGION_SIZE, "c62-calibration",
                          "64 KB: this radio's factory RF calibration (0x3B0000). Takes about 10 seconds."),
                     ];
@@ -596,7 +596,7 @@ impl FlashTab {
                     }
                     if ui
                         .add_enabled(why.is_none(), crate::danger("Restore settings…"))
-                        .on_hover_text("A 64 KB c62-settings file: settings and memory channels M1 to M200 (0x2B0000).")
+                        .on_hover_text("A 64 KB c62-settings file: settings and the old memory channels M1 to M200 (0x2B0000). Zones (0x380000) are not in it: they are in a full backup and on the Channels tab.")
                         .on_disabled_hover_text(why.unwrap_or_default())
                         .clicked()
                     {

@@ -83,6 +83,9 @@ pub struct Channel {
     pub extra: u8,
     /// DMR channels only: key ID and the 5-byte key (kept in DMRC)
     pub key: Option<[u8; 6]>,
+    /// TX power in hundreds of mW. Zones only (`zones.rs`): the list has no
+    /// field for it and the radio gives its channels full power, 50
+    pub power: u8,
 }
 
 #[derive(Clone, Default)]
@@ -181,6 +184,7 @@ impl List {
                 res: r[18],
                 extra: r[19],
                 key: None,
+                power: 50,
             });
             at += 20;
         }

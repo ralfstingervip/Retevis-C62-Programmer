@@ -11,6 +11,7 @@ mod map;
 mod pclink;
 mod remote;
 mod settings;
+mod zones;
 
 use eframe::egui;
 use egui::{Color32, RichText, Stroke};
@@ -213,7 +214,7 @@ impl App {
             link_error: String::new(),
             flash: flash::FlashTab::new(),
             settings: settings::SettingsTab::new(),
-            channels: channels::ChannelsTab::new(get("channels")),
+            channels: channels::ChannelsTab::new(get("channels"), get("zones")),
             aprs: aprs::AprsTab::new(aprs_cfg),
             remote: remote::RemoteTab::new(),
         }
@@ -334,6 +335,7 @@ impl eframe::App for App {
         if let Some(s) = self.channels.saved() {
             storage.set_string("channels", s);
         }
+        storage.set_string("zones", self.channels.saved_zones());
         if let Ok(s) = serde_json::to_string(self.aprs.config()) {
             storage.set_string("aprs", s);
         }

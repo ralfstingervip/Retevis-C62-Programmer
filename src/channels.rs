@@ -2,9 +2,12 @@
 //! row per channel, dropdowns for closed choices, copy / paste as
 //! tab-separated text (Excel), CSV, .bin files, and Read / Write in burn
 //! mode through the Flash tab's job runner (one cable, one job at a time).
+//! A switch shows the zones (`zones.rs`, 0x380000) in the same sheet instead:
+//! one zone of 100 fixed slots at a time.
 
 use crate::chlist::{self, Channel, List, DMR, DSTAR, FM, M17, NXDN, P25, TETRA, YSF};
 use crate::flash::FlashTab;
+use crate::zones::{self, Zones};
 use eframe::egui::{self, Color32, Id, Rect, RichText, Sense, Stroke, vec2};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -35,10 +38,14 @@ enum Col {
     P25Site,
     YsfDg,
     YsfTxDg,
+    Power,
+    M17Can,
 }
 
-/// Column, header (also the CSV header), width, hover hint
-const COLS: [(Col, &str, f32, &str); 21] = [
+/// Column, header (also the CSV header), width, hover hint. The channel list
+/// uses the first 21; zones add the last two. Rows as text keep this order
+/// in both views, so rows paste from one into the other.
+const COLS: [(Col, &str, f32, &str); 23] = [
     (Col::Name, "Name", 130.0, "Plain ASCII; the main screen shows 12 characters."),
     (Col::Mode, "Mode", 86.0, "Changing the mode sets that mode's defaults, as the radio's channel editor does."),
     (Col::Rx, "RX MHz", 92.0, "Receive frequency in MHz."),
@@ -60,7 +67,23 @@ const COLS: [(Col, &str, f32, &str); 21] = [
     (Col::P25Site, "P25 site", 100.0, "P25: a trunked site from this list (sets the frequencies), or None."),
     (Col::YsfDg, "YSF DG-ID", 76.0, "YSF: receive DG-ID filter, 0 to 99 (0 = any)."),
     (Col::YsfTxDg, "YSF TX DG-ID", 92.0, "YSF: DG-ID sent, 0 to 99; empty = the radio's setting."),
+    (Col::Power, "Power", 72.0, "Transmit power."),
+    (Col::M17Can, "M17 CAN", 72.0, "M17: channel access number 0 to 15, RX and TX."),
 ];
+const LIST_COLS: [usize; 21] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+/// Zones: no DMR key or P25 site (the record has no field for them); power after bandwidth
+const ZONE_COLS: [usize; 21] = [0, 1, 2, 3, 4, 21, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 19, 20, 22];
+/// Extra CSV columns of the zones file
+const PLACE: [&str; 3] = ["Zone", "Zone name", "Slot"];
+
+fn shown(zones: bool) -> &'static [usize] {
+    if zones { &ZONE_COLS } else { &LIST_COLS }
+}
+
+/// How many COLS rows as text carry
+fn ncols(zones: bool) -> usize {
+    if zones { COLS.len() } else { LIST_COLS.len() }
+}
 
 const ROW_H: f32 = 24.0;
 const NUM_W: f32 = 46.0;
@@ -82,19 +105,22 @@ fn can_tx(ch: &Channel) -> bool {
     matches!(ch.mode, FM | DMR | P25 | YSF | DSTAR | NXDN) && !is_site(ch)
 }
 
-/// Does the column mean anything for this row's mode?
-fn applies(ch: &Channel, col: Col) -> bool {
+/// Does the column mean anything for this row's mode? `zones`: a zone slot.
+fn applies(ch: &Channel, col: Col, zones: bool) -> bool {
     match col {
         Col::Name | Col::Mode => true,
         Col::Rx => !is_site(ch),
-        Col::Tx => can_tx(ch) && ch.mode != DMR,
+        Col::Tx => can_tx(ch) && (zones || ch.mode != DMR),
         Col::TxOk => can_tx(ch),
         Col::Bw | Col::RxTone | Col::TxTone => ch.mode == FM,
-        Col::DmrTg | Col::DmrCc | Col::DmrTs | Col::DmrCall | Col::DmrKey => ch.mode == DMR,
+        Col::DmrTg | Col::DmrCc | Col::DmrTs | Col::DmrCall => ch.mode == DMR,
+        Col::DmrKey => !zones && ch.mode == DMR,
         Col::NxdnRan | Col::NxdnTg | Col::NxdnLcn => ch.mode == NXDN,
         Col::P25Nac | Col::P25Tg => ch.mode == P25 && !is_site(ch),
-        Col::P25Site => ch.mode == P25,
+        Col::P25Site => !zones && ch.mode == P25,
         Col::YsfDg | Col::YsfTxDg => ch.mode == YSF,
+        Col::Power => zones && can_tx(ch),
+        Col::M17Can => zones && ch.mode == M17,
     }
 }
 
@@ -193,6 +219,8 @@ fn get(ch: &Channel, col: Col, sites: &Sites) -> String {
         Col::P25Site => "None".into(),
         Col::YsfDg => if ch.rxt <= 99 { ch.rxt } else { 0 }.to_string(),
         Col::YsfTxDg => if (1..=100).contains(&ch.txt) { (ch.txt - 1).to_string() } else { String::new() },
+        Col::Power => format!("{} W", ch.power as f32 / 10.0),
+        Col::M17Can => (ch.rxt & 0x0F).to_string(),
     }
 }
 
@@ -214,6 +242,7 @@ fn choices(col: Col, sites: &Sites) -> Option<Vec<String>> {
         Col::DmrTs => v(&["Auto", "TS1", "TS2"]),
         Col::DmrCall => v(&["Group", "Private"]),
         Col::P25Site => Some(std::iter::once("None".to_string()).chain(sites.iter().map(|s| s.0.clone())).collect()),
+        Col::Power => v(&["1 W", "2.5 W", "5 W"]), // the radio's own choices
         _ => None,
     }
 }
@@ -298,6 +327,7 @@ fn set(ch: &mut Channel, col: Col, t: &str, sites: &Sites) -> Result<(), String>
         Col::DmrCc => {
             let cc = if empty || lower == "auto" { 0 } else { num(t, 15)? as u8 + 1 };
             ch.res = (ch.res & !0x1F) | cc;
+            ch.extra = 0; // a zone's own TX colour code: TX = RX, as the radio's editor
         }
         Col::DmrTs => {
             let ts = match lower.as_str() {
@@ -378,6 +408,17 @@ fn set(ch: &mut Channel, col: Col, t: &str, sites: &Sites) -> Result<(), String>
         }
         Col::YsfDg => ch.rxt = if empty { 0 } else { num(t, 99)? as u8 },
         Col::YsfTxDg => ch.txt = if empty { 0 } else { num(t, 99)? as u8 + 1 },
+        Col::Power => {
+            let w: f64 = lower.trim_end_matches('w').trim().replace(',', ".").parse().map_err(|_| "watts: 1, 2.5 or 5".to_string())?;
+            if !(0.0..=25.5).contains(&w) {
+                return Err("watts: 1, 2.5 or 5".into());
+            }
+            ch.power = (w * 10.0).round() as u8;
+        }
+        Col::M17Can => {
+            let can = num(t, 15)? as u8;
+            ch.rxt = can | can << 4;
+        }
     }
     Ok(())
 }
@@ -386,7 +427,7 @@ fn set(ch: &mut Channel, col: Col, t: &str, sites: &Sites) -> Result<(), String>
 fn warning(ch: &Channel, col: Col) -> Option<&'static str> {
     let in_band = |hz: u32| (137_000_000..=174_000_000).contains(&hz) || (400_000_000..=480_000_000).contains(&hz);
     match col {
-        Col::Name if ch.name.len() > 12 => Some("The main screen shows 12 characters."),
+        Col::Name if ch.name.len() > 12 => Some("The main screen shows 12 characters; a zone slot keeps 15."),
         Col::Rx if !in_band(ch.rx_hz) => Some("Outside the C62's bands (137-174 / 400-480 MHz)."),
         Col::Tx if !in_band(ch.tx_hz) => Some("Outside the C62's bands (137-174 / 400-480 MHz)."),
         _ => None,
@@ -407,6 +448,7 @@ fn new_channel(n: usize) -> Channel {
         res: 0,
         extra: 0,
         key: None,
+        power: 50,
     }
 }
 
@@ -459,24 +501,75 @@ fn parse_table(text: &str, delim: char) -> Vec<Vec<String>> {
     rows
 }
 
-fn to_text(chs: &[Channel], sites: &Sites, delim: char, header: bool) -> String {
+fn cells(ch: &Channel, sites: &Sites, zones: bool) -> Vec<String> {
+    COLS[..ncols(zones)].iter().map(|c| if applies(ch, c.0, zones) { get(ch, c.0, sites) } else { String::new() }).collect()
+}
+
+fn header(zones: bool) -> Vec<String> {
+    COLS[..ncols(zones)].iter().map(|c| c.1.to_string()).collect()
+}
+
+fn to_text(chs: &[Channel], sites: &Sites, delim: char, with_header: bool, zones: bool) -> String {
     let mut rows = Vec::new();
-    if header {
-        rows.push(COLS.iter().map(|c| c.1.to_string()).collect());
+    if with_header {
+        rows.push(header(zones));
     }
     for ch in chs {
-        rows.push(COLS.iter().map(|c| if applies(ch, c.0) { get(ch, c.0, sites) } else { String::new() }).collect());
+        rows.push(cells(ch, sites, zones));
     }
     write_table(&rows, delim)
 }
 
-/// Channels from CSV / pasted rows, and one line per row that could not be read.
-/// A header row (ours, in any column order) is recognised and maps the columns.
-fn from_text(text: &str, delim: char, sites: &Sites) -> (Vec<Channel>, Vec<String>) {
+/// The zones as one CSV: Zone, Zone name, Slot, then the channel columns
+fn zones_to_csv(z: &Zones) -> String {
+    let mut rows = vec![PLACE.iter().map(|s| s.to_string()).chain(header(true)).collect()];
+    for (zi, zone) in z.slots.iter().enumerate() {
+        for (si, ch) in zone.iter().enumerate() {
+            if let Some(ch) = ch {
+                rows.push([(zi + 1).to_string(), z.names[zi].clone(), (si + 1).to_string()].into_iter().chain(cells(ch, &[], true)).collect());
+            }
+        }
+    }
+    write_table(&rows, ',')
+}
+
+/// Zones from `zones_to_csv` text (the radio's current zone kept), and the rows not read
+fn zones_from_csv(text: &str, current: u8) -> (Zones, Vec<String>) {
+    let (rows, mut errors) = from_text(text, ',', &[], true);
+    let mut z = Zones { current, ..Zones::default() };
+    for (ch, [zone, zname, slot]) in rows {
+        match (zone.trim().parse::<usize>(), slot.trim().parse::<usize>()) {
+            (Ok(zi @ 1..=zones::ZONES), Ok(si @ 1..=zones::SLOTS)) => {
+                if z.slots[zi - 1][si - 1].is_some() {
+                    errors.push(format!("{:?}: Zone {zi} Slot {si} twice, the first row kept", ch.name));
+                    continue;
+                }
+                if !zname.trim().is_empty() {
+                    z.names[zi - 1] = zone_name(&zname);
+                }
+                z.slots[zi - 1][si - 1] = Some(ch);
+            }
+            _ => errors.push(format!("{:?}: Zone must be 1 to 20 and Slot 1 to 100", ch.name)),
+        }
+    }
+    (z, errors)
+}
+
+/// A zone name as the radio keeps it: printable ASCII, 15 characters
+fn zone_name(s: &str) -> String {
+    s.chars().filter(|c| (' '..='~').contains(c)).take(15).collect()
+}
+
+/// Channels from CSV / pasted rows, each with its PLACE cells (empty when
+/// absent), and one line per row that could not be read. A header row (ours,
+/// in any column order) is recognised and maps the columns.
+fn from_text(text: &str, delim: char, sites: &Sites, zones: bool) -> (Vec<(Channel, [String; 3])>, Vec<String>) {
     let mut rows = parse_table(text, delim);
     let is_header = rows.first().is_some_and(|r| r.iter().any(|c| c.trim().eq_ignore_ascii_case("RX MHz")));
+    let mut place = [None; 3];
     let map: Vec<Option<usize>> = if is_header {
         let h = rows.remove(0);
+        place = PLACE.map(|p| h.iter().position(|c| c.trim().eq_ignore_ascii_case(p)));
         h.iter().map(|c| COLS.iter().position(|col| col.1.eq_ignore_ascii_case(c.trim()))).collect()
     } else {
         (0..COLS.len()).map(Some).collect()
@@ -493,7 +586,7 @@ fn from_text(text: &str, delim: char, sites: &Sites) -> (Vec<Channel>, Vec<Strin
         for ci in order {
             let (col, name) = (COLS[ci].0, COLS[ci].1);
             let Some(t) = cell(ci) else { continue };
-            if applies(&ch, col) && (!t.trim().is_empty() || col == Col::Name) {
+            if applies(&ch, col, zones) && (!t.trim().is_empty() || col == Col::Name) {
                 result = set(&mut ch, col, t, sites).map_err(|e| format!("{name}: {e}"));
                 if result.is_err() {
                     break;
@@ -505,7 +598,7 @@ fn from_text(text: &str, delim: char, sites: &Sites) -> (Vec<Channel>, Vec<Strin
             result = Err("RX MHz is empty".to_string());
         }
         match result {
-            Ok(()) => out.push(ch),
+            Ok(()) => out.push((ch, place.map(|p| p.and_then(|i| row.get(i)).cloned().unwrap_or_default()))),
             Err(e) => errors.push(format!("Line {line}: {e}")),
         }
     }
@@ -529,16 +622,31 @@ pub struct ChannelsTab {
     ran_job: bool,
     /// A Read job's result
     incoming: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Showing the zones (the radio's memory channels), not the list
+    zones_view: bool,
+    zones: Zones,
+    /// The zone in the sheet
+    zone: usize,
+    zsource: String,
+    zincoming: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+fn unbase64(s: Option<String>) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s?).ok()
 }
 
 impl ChannelsTab {
-    /// `saved`: the working list from the last run (base64 image)
-    pub fn new(saved: Option<String>) -> Self {
-        use base64::Engine;
-        let list = saved
-            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-            .and_then(|b| List::parse(&b).ok());
+    /// `saved` / `zsaved`: the working list and zones from the last run (base64 images)
+    pub fn new(saved: Option<String>, zsaved: Option<String>) -> Self {
+        let list = unbase64(saved).and_then(|b| List::parse(&b).ok());
+        let zones = unbase64(zsaved).and_then(|b| Zones::parse(&b).ok());
         Self {
+            zones_view: false,
+            zsource: if zones.is_some() { "the last run" } else { "" }.into(),
+            zones: zones.unwrap_or_default(),
+            zone: 0,
+            zincoming: Arc::default(),
             source: if list.is_some() { "the last run" } else { "" }.into(),
             list: list.unwrap_or_default(),
             sel: BTreeSet::new(),
@@ -557,6 +665,117 @@ impl ChannelsTab {
         use base64::Engine;
         let img = self.list.compile().ok()?;
         Some(base64::engine::general_purpose::STANDARD.encode(img))
+    }
+
+    /// The working zones for the saved state
+    pub fn saved_zones(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(self.zones.build())
+    }
+
+    fn zones_used(&self) -> usize {
+        (0..zones::ZONES).map(|z| self.zones.used(z)).sum()
+    }
+
+    fn zones_ok_to_replace(&self) -> bool {
+        let n = self.zones_used();
+        n == 0
+            || rfd::MessageDialog::new()
+                .set_title("Replace the zones")
+                .set_description(format!("Replace the {n} channels in the 20 zones?"))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes
+    }
+
+    /// The zone region: a 192 KB .bin, a 4 MB full backup (its 0x380000 slice), or flash read from the radio.
+    fn load_zones(&mut self, bytes: &[u8], source: &str) {
+        let at = zones::ADDR as usize;
+        let region = match bytes.len() {
+            crate::burn::FULL_SIZE => &bytes[at..at + zones::SIZE],
+            zones::SIZE => bytes,
+            n => return self.say(crate::ERR, format!("{source} is {n} bytes: a zones file is 196,608 bytes, a full backup 4,194,304.")),
+        };
+        match Zones::parse(region) {
+            Ok(z) => {
+                self.zones = z;
+                self.zsource = source.to_string();
+                self.sel.clear();
+                self.reshaped();
+                self.say(crate::OK, format!("Loaded {} channels in 20 zones from {source}.", self.zones_used()));
+            }
+            Err(e) => self.say(crate::WARN, format!("{source}: {e}.")),
+        }
+    }
+
+    fn open_zones(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Zones .bin, full backup or CSV", &["bin", "csv"]).pick_file() else {
+            return;
+        };
+        if !self.zones_ok_to_replace() {
+            return;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match std::fs::read(&path) {
+            Err(e) => self.say(crate::ERR, format!("Could not read {}: {e}", path.display())),
+            Ok(b) if is_csv(&path) => {
+                let (z, errors) = zones_from_csv(&String::from_utf8_lossy(&b), self.zones.current);
+                if z.names.iter().all(String::is_empty) && (0..zones::ZONES).all(|i| z.used(i) == 0) {
+                    return self.report(&format!("{name} holds no zone channels (it needs Zone and Slot columns); the table is unchanged"), &errors);
+                }
+                self.zones = z;
+                self.zsource = name.clone();
+                self.sel.clear();
+                self.reshaped();
+                self.report(&format!("Loaded {} channels from {name}", self.zones_used()), &errors);
+            }
+            Ok(b) => self.load_zones(&b, &name),
+        }
+    }
+
+    fn save_zones(&mut self, csv: bool) {
+        let (ext, what) = if csv { ("csv", "CSV") } else { ("bin", "Zones") };
+        let Some(path) = rfd::FileDialog::new().add_filter(what, &[ext]).set_file_name(format!("zones.{ext}")).save_file() else {
+            return;
+        };
+        let data = if csv { zones_to_csv(&self.zones).into_bytes() } else { self.zones.build() };
+        match std::fs::write(&path, data) {
+            Ok(()) => self.say(crate::OK, format!("Saved {}.", path.display())),
+            Err(e) => self.say(crate::ERR, format!("Could not save {}: {e}", path.display())),
+        }
+    }
+
+    /// Clear / move the selected slots of the zone in the sheet
+    fn zone_tools(&mut self, ui: &mut egui::Ui) {
+        let slots = &mut self.zones.slots[self.zone];
+        let sel: Vec<usize> = self.sel.iter().copied().collect();
+        let (first, last) = (sel.first().copied(), sel.last().copied());
+        let tools: [(&str, bool, &str); 3] = [
+            ("Clear", first.is_some(), "Empty the selected slots."),
+            ("Move up", first.is_some_and(|f| f > 0), "Move the selected slots up one."),
+            ("Move down", last.is_some_and(|l| l + 1 < zones::SLOTS), "Move the selected slots down one."),
+        ];
+        let mut clicked = None;
+        for (i, (label, on, tip)) in tools.into_iter().enumerate() {
+            let r = ui.add_enabled(on, egui::Button::new(label)).on_hover_text(tip);
+            if r.on_disabled_hover_text("Select slots first: click the slot numbers.").clicked() {
+                clicked = Some(i);
+            }
+        }
+        match clicked {
+            Some(0) => sel.iter().for_each(|&i| slots[i] = None),
+            Some(1) => {
+                sel.iter().for_each(|&i| slots.swap(i - 1, i));
+                self.sel = sel.iter().map(|i| i - 1).collect();
+            }
+            Some(_) => {
+                sel.iter().rev().for_each(|&i| slots.swap(i, i + 1));
+                self.sel = sel.iter().map(|i| i + 1).collect();
+            }
+            None => return,
+        }
+        self.anchor = self.sel.first().copied().unwrap_or(0);
+        self.reshaped();
     }
 
     fn say(&mut self, colour: Color32, text: impl Into<String>) {
@@ -615,8 +834,8 @@ impl ChannelsTab {
         match std::fs::read(&path) {
             Err(e) => self.say(crate::ERR, format!("Could not read {}: {e}", path.display())),
             Ok(b) if is_csv(&path) => {
-                let (chs, errors) = from_text(&String::from_utf8_lossy(&b), ',', &self.list.sites);
-                self.list.channels = chs;
+                let (rows, errors) = from_text(&String::from_utf8_lossy(&b), ',', &self.list.sites, false);
+                self.list.channels = rows.into_iter().map(|r| r.0).collect();
                 self.source = name.clone();
                 self.sel.clear();
                 self.reshaped();
@@ -647,7 +866,7 @@ impl ChannelsTab {
             return;
         };
         let data = if csv {
-            Ok(to_text(&self.list.channels, &self.list.sites, ',', true).into_bytes())
+            Ok(to_text(&self.list.channels, &self.list.sites, ',', true, false).into_bytes())
         } else {
             self.list.compile()
         };
@@ -661,15 +880,35 @@ impl ChannelsTab {
         if self.sel.is_empty() {
             return self.say(crate::WARN, "Select rows first: click the row numbers (Shift = range, Ctrl = add).");
         }
-        let rows: Vec<Channel> = self.sel.iter().map(|&i| self.list.channels[i].clone()).collect();
-        ctx.copy_text(to_text(&rows, &self.list.sites, '\t', false));
-        self.say(crate::OK, format!("Copied {} rows. They paste into Excel or back into this table.", rows.len()));
+        let z = self.zones_view;
+        let rows: Vec<Channel> = if z {
+            self.sel.iter().filter_map(|&i| self.zones.slots[self.zone][i].clone()).collect()
+        } else {
+            self.sel.iter().map(|&i| self.list.channels[i].clone()).collect()
+        };
+        ctx.copy_text(to_text(&rows, &self.list.sites, '\t', false, z));
+        self.say(crate::OK, format!("Copied {} rows. They paste into Excel or back into either table.", rows.len()));
     }
 
     fn paste(&mut self, text: &str) {
-        let (chs, errors) = from_text(text, '\t', &self.list.sites);
+        let (rows, errors) = from_text(text, '\t', &self.list.sites, self.zones_view);
+        let chs: Vec<Channel> = rows.into_iter().map(|r| r.0).collect();
         if chs.is_empty() && errors.is_empty() {
             return;
+        }
+        if self.zones_view {
+            // Over the slots from the first selected one (else the first empty one)
+            let slots = &mut self.zones.slots[self.zone];
+            let at = self.sel.first().copied().or(slots.iter().position(|s| s.is_none())).unwrap_or(0);
+            let n = chs.len().min(zones::SLOTS - at);
+            let lost = chs.len() - n;
+            for (i, ch) in chs.into_iter().take(n).enumerate() {
+                slots[at + i] = Some(ch);
+            }
+            self.sel = (at..at + n).collect();
+            self.reshaped();
+            let more = if lost > 0 { format!(" ({lost} did not fit: slot 100 is the last)") } else { String::new() };
+            return self.report(&format!("Pasted {n} rows from slot {}{more}", at + 1), &errors);
         }
         let at = self.sel.last().map_or(self.list.channels.len(), |&i| i + 1);
         let n = chs.len();
@@ -747,6 +986,10 @@ impl ChannelsTab {
         if let Some(bytes) = read {
             self.load_image(&bytes, "the radio");
         }
+        let read = self.zincoming.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(bytes) = read {
+            self.load_zones(&bytes, "the radio");
+        }
         // Ctrl+C / Ctrl+V are the table's unless a text cell has the keyboard
         if !ctx.text_edit_focused() {
             for ev in ctx.input(|i| i.events.clone()) {
@@ -790,6 +1033,24 @@ impl ChannelsTab {
                 .show(ui, |ui| jobs.job_ui(ui));
         }
 
+        ui.horizontal(|ui| {
+            let views = [
+                (false, "Channel list (0x2C0000)", "The list made on a PC: every mode, DMR contacts, P25 sites, TETRA. Shown first in memory mode."),
+                (true, "Zones (radio memory)", "The radio's own memory channels: 20 named zones of 100, also edited on the radio (0x380000)."),
+            ];
+            for (z, label, tip) in views {
+                if ui.selectable_label(self.zones_view == z, label).on_hover_text(tip).clicked() && self.zones_view != z {
+                    self.zones_view = z;
+                    self.sel.clear();
+                    self.reshaped();
+                    self.msg = None;
+                }
+            }
+        });
+        if self.zones_view {
+            return self.zones_ui(ui, &ctx, no_radio, backup_ok, port, jobs);
+        }
+
         crate::card(ui, "", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -822,7 +1083,7 @@ impl ChannelsTab {
                 if let (true, Ok(mut img)) = (r.clicked(), image.clone()) {
                     img.resize(chlist::SIZE, 0xFF); // no older list's tail may survive behind it
                     let (p, n) = (port.to_string(), self.list.channels.len());
-                    jobs.start(&ctx, "Write channel list", move |j| write_job(j, &p, &img, n));
+                    jobs.start(&ctx, "Write channel list", move |j| write_job(j, &p, chlist::ADDR, &img, &format!("{n} channels")));
                     self.ran_job = true;
                 }
                 if !backup_ok {
@@ -867,8 +1128,119 @@ impl ChannelsTab {
         self.table(ui);
     }
 
+    /// The Zones view: its toolbar card and the zone's 100 slots
+    fn zones_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, no_radio: Option<&str>, backup_ok: bool, port: &str, jobs: &FlashTab) {
+        let no_write = no_radio
+            .or((!self.bad.is_empty()).then_some("Fix the red cells first."))
+            .or((!backup_ok).then_some("Locked until a full 4 MB backup exists (Flash & Backup tab)."));
+        crate::card(ui, "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.button("Open file…").on_hover_text("A zones .bin (192 KB), a 4 MB full backup, or a zones CSV.").clicked() {
+                    self.open_zones();
+                }
+                if ui.button("Save .bin…").on_hover_text("The 192 KB zone memory, as written to the radio.").clicked() {
+                    self.save_zones(false);
+                }
+                if ui.button("Export CSV…").on_hover_text("Every used slot of every zone, with Zone, Zone name and Slot columns.").clicked() {
+                    self.save_zones(true);
+                }
+                ui.separator();
+                let r = ui
+                    .add_enabled(no_radio.is_none(), egui::Button::new("Read from radio"))
+                    .on_hover_text("Burn mode: read the zones (0x380000, 192 KB, about 35 s) into the table.")
+                    .on_disabled_hover_text(no_radio.unwrap_or_default());
+                if r.clicked() && self.zones_ok_to_replace() {
+                    let (p, incoming) = (port.to_string(), self.zincoming.clone());
+                    jobs.start(ctx, "Read zones", move |j| read_zones_job(j, &p, &incoming));
+                    self.ran_job = true;
+                }
+                let r = ui
+                    .add_enabled(no_write.is_none(), crate::danger("Write to radio"))
+                    .on_hover_text(
+                        "Burn mode: write all 20 zones over the radio's zone memory (0x380000, 192 KB) and verify it. Needs \
+                         firmware with zones (older firmware keeps saved calls there). Channels saved on the radio since the \
+                         last Read are lost. Turn the radio off and on afterwards.",
+                    )
+                    .on_disabled_hover_text(no_write.unwrap_or_default());
+                let sure = || {
+                    rfd::MessageDialog::new()
+                        .set_title("Write the zones")
+                        .set_description(format!(
+                            "Write these {} channels over all 20 zones of the radio? Channels saved on the radio since \
+                             the last Read are lost. Only for firmware with zones: older firmware keeps saved TETRA \
+                             calls there.",
+                            self.zones_used()
+                        ))
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show()
+                        == rfd::MessageDialogResult::Yes
+                };
+                if r.clicked() && sure() {
+                    let (p, img, n) = (port.to_string(), self.zones.build(), self.zones_used());
+                    jobs.start(ctx, "Write zones", move |j| write_job(j, &p, zones::ADDR, &img, &format!("{n} channels in 20 zones")));
+                    self.ran_job = true;
+                }
+                if !backup_ok {
+                    ui.checkbox(&mut self.have_backup, "I have a full backup elsewhere");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let mut zone = self.zone;
+                egui::ComboBox::from_id_salt("zone_pick")
+                    .width(200.0)
+                    .height(480.0)
+                    .selected_text(format!("{} {} ({} used)", zone + 1, self.zones.label(zone), self.zones.used(zone)))
+                    .show_ui(ui, |ui| {
+                        for z in 0..zones::ZONES {
+                            let text = format!("{} {} ({} used)", z + 1, self.zones.label(z), self.zones.used(z));
+                            ui.selectable_value(&mut zone, z, text);
+                        }
+                    });
+                if zone != self.zone {
+                    self.zone = zone;
+                    self.sel.clear();
+                    self.reshaped();
+                }
+                ui.label("Name");
+                let name = &mut self.zones.names[self.zone];
+                let r = ui.add(egui::TextEdit::singleline(name).char_limit(15).desired_width(130.0).hint_text(format!("Zone {}", self.zone + 1)));
+                if r.changed() {
+                    *name = zone_name(name);
+                }
+                r.on_hover_text("Up to 15 characters, plain ASCII. Empty = \"Zone N\" on the radio.");
+                ui.separator();
+                self.zone_tools(ui);
+                ui.separator();
+                if ui.button("Copy").on_hover_text("Ctrl+C: the selected slots, tab-separated (Excel).").clicked() {
+                    self.copy(ctx);
+                }
+                if ui.button("Paste").on_hover_text("Ctrl+V: rows from Excel or either table, over the slots from the selected one.").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+            });
+            let current = self.zones.current as usize;
+            let mut about = format!(
+                "{} channels in 20 zones · the radio's zone: {} {}",
+                self.zones_used(),
+                current + 1,
+                self.zones.label(current)
+            );
+            if !self.zsource.is_empty() {
+                about += &format!(" · from {}", self.zsource);
+            }
+            ui.add(egui::Label::new(RichText::new(about).color(crate::MUTED)).wrap());
+            if let Some((colour, text)) = &self.msg {
+                ui.label(RichText::new(text).color(*colour));
+            }
+        });
+        self.table(ui);
+    }
+
     fn table(&mut self, ui: &mut egui::Ui) {
-        let total_w = NUM_W + COLS.iter().map(|c| c.2).sum::<f32>();
+        let cols = shown(self.zones_view);
+        let total_w = NUM_W + cols.iter().map(|&c| COLS[c].2).sum::<f32>();
         ui.spacing_mut().item_spacing.y = 0.0;
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
         ui.spacing_mut().interact_size.y = ROW_H - 4.0;
@@ -881,7 +1253,7 @@ impl ChannelsTab {
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = 0.into();
         }
-        let n = self.list.channels.len();
+        let n = if self.zones_view { zones::SLOTS } else { self.list.channels.len() };
         let out = egui::ScrollArea::both()
             .id_salt("ch_table")
             .auto_shrink(false)
@@ -899,7 +1271,8 @@ impl ChannelsTab {
         let painter = ui.painter_at(head);
         painter.rect_filled(head, 0, Color32::from_rgb(15, 17, 21));
         let mut x = out.inner + NUM_W; // where the rows were drawn
-        for (ci, (_, name, w, tip)) in COLS.iter().enumerate() {
+        for &ci in cols {
+            let (_, name, w, tip) = &COLS[ci];
             let cell = Rect::from_min_size(egui::pos2(x, head.top()), vec2(*w, ROW_H));
             painter.text(cell.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, *name, egui::FontId::proportional(13.0), crate::MUTED);
             painter.vline(x, head.y_range(), Stroke::new(1.0, GRID));
@@ -912,6 +1285,7 @@ impl ChannelsTab {
     }
 
     fn row(&mut self, ui: &mut egui::Ui, r: usize, rect: Rect) {
+        let zones = self.zones_view;
         let selected = self.sel.contains(&r);
         let fill = if selected {
             ui.visuals().selection.bg_fill.gamma_multiply(0.6)
@@ -930,7 +1304,10 @@ impl ChannelsTab {
         if resp.clicked() {
             let m = ui.input(|i| i.modifiers);
             if m.shift {
-                self.sel = (self.anchor.min(r)..=self.anchor.max(r)).collect();
+                // The anchor may be from the other view or a longer list
+                let n = if zones { zones::SLOTS } else { self.list.channels.len() };
+                let a = self.anchor.min(n - 1);
+                self.sel = (a.min(r)..=a.max(r)).collect();
             } else if m.command {
                 if !self.sel.remove(&r) {
                     self.sel.insert(r);
@@ -943,14 +1320,30 @@ impl ChannelsTab {
             ui.memory_mut(|m| m.stop_text_input()); // so Ctrl+C copies rows
         }
 
+        // An empty zone slot: one button to fill it
+        if zones && self.zones.slots[self.zone][r].is_none() {
+            let cell = Rect::from_min_size(rect.min + vec2(NUM_W, 0.0), vec2(COLS[0].2, ROW_H)).shrink2(vec2(2.0, 1.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let add = egui::Button::new(RichText::new("+ Add").color(crate::MUTED)).frame(false);
+            if child.add(add).on_hover_text("Put a new FM channel in this slot.").clicked() {
+                self.zones.slots[self.zone][r] = Some(new_channel(r + 1));
+            }
+            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, GRID));
+            return;
+        }
+
         let sites = std::mem::take(&mut self.list.sites);
         let mut x = rect.left() + NUM_W;
-        for (ci, &(col, _, w, _)) in COLS.iter().enumerate() {
+        for &ci in shown(zones) {
+            let (col, _, w, _) = COLS[ci];
             let cell = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, ROW_H));
             x += w;
             ui.painter().vline(cell.left(), cell.y_range(), Stroke::new(1.0, GRID));
-            let ch = &mut self.list.channels[r];
-            if !applies(ch, col) {
+            let ch = match zones {
+                true => self.zones.slots[self.zone][r].as_mut().expect("empty slots return above"),
+                false => &mut self.list.channels[r],
+            };
+            if !applies(ch, col, zones) {
                 ui.painter().rect_filled(cell.shrink(0.5), 0, NA_FILL);
                 continue;
             }
@@ -1030,7 +1423,7 @@ impl ChannelsTab {
 
 fn is_choice(col: Col) -> bool {
     use Col::*;
-    matches!(col, Mode | Bw | TxOk | RxTone | TxTone | DmrCc | DmrTs | DmrCall | P25Site)
+    matches!(col, Mode | Bw | TxOk | RxTone | TxTone | DmrCc | DmrTs | DmrCall | P25Site | Power)
 }
 
 fn is_csv(path: &Path) -> bool {
@@ -1049,32 +1442,56 @@ fn read_job(j: &crate::flash::Job, port: &str, incoming: &Mutex<Option<Vec<u8>>>
     Ok(format!("Read {n} channels into the table. Re-enter burn mode before the next job."))
 }
 
-fn write_job(j: &crate::flash::Job, port: &str, img: &[u8], n: usize) -> Result<String, String> {
+fn read_zones_job(j: &crate::flash::Job, port: &str, incoming: &Mutex<Option<Vec<u8>>>) -> Result<String, String> {
     let stub = j.stub()?;
     let mut b = j.connect(port, &stub)?;
-    j.log(&format!("Writing {n} channels at 0x{:06X} (64 KB)...", chlist::ADDR));
-    b.write_and_verify(chlist::ADDR, img, &mut |d, t| j.progress(d, t))?;
-    Ok("Channel list written and verified. Turn the radio off, unplug the cable and turn it on again: it loads the list at start-up.".into())
+    let (data, _md5) = b.read_and_verify(zones::ADDR, zones::SIZE, &mut |d, t| j.progress(d, t))?;
+    let z = Zones::parse(&data).map_err(|e| format!("The radio's zone memory holds {e}. Re-enter burn mode before the next job."))?;
+    let n: usize = (0..zones::ZONES).map(|i| z.used(i)).sum();
+    *incoming.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
+    Ok(format!("Read {n} channels in 20 zones into the table. Re-enter burn mode before the next job."))
+}
+
+/// `what`: "12 channels", for the log
+fn write_job(j: &crate::flash::Job, port: &str, addr: u32, img: &[u8], what: &str) -> Result<String, String> {
+    let stub = j.stub()?;
+    let mut b = j.connect(port, &stub)?;
+    j.log(&format!("Writing {what} at 0x{addr:06X} ({} KB)...", img.len() / 1024));
+    b.write_and_verify(addr, img, &mut |d, t| j.progress(d, t))?;
+    Ok("Written and verified. Turn the radio off, unplug the cable and turn it on again: it loads them at start-up.".into())
 }
 
 #[test]
 fn rows_as_text_round_trip() {
     let list = List::parse(include_bytes!("../assets/channels_test.bin")).unwrap();
+    let firsts = |rows: Vec<(Channel, [String; 3])>| rows.into_iter().map(|r| r.0).collect::<Vec<_>>();
     // Every channel of every mode survives CSV and tab-separated text
     for delim in [',', '\t'] {
-        let text = to_text(&list.channels, &list.sites, delim, true);
-        let (back, errors) = from_text(&text, delim, &list.sites);
+        let text = to_text(&list.channels, &list.sites, delim, true, false);
+        let (back, errors) = from_text(&text, delim, &list.sites, false);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(back, list.channels);
+        assert_eq!(firsts(back), list.channels);
     }
     // Quotes, commas, a header in another order, a bad row reported
     let mut ch = new_channel(1);
     set(&mut ch, Col::Name, "A, \"b\"", &[]).unwrap();
     set(&mut ch, Col::RxTone, "D023I", &[]).unwrap();
-    let csv = to_text(std::slice::from_ref(&ch), &[], ',', false);
+    let csv = to_text(std::slice::from_ref(&ch), &[], ',', false, false);
     assert!(csv.starts_with("\"A, \"\"b\"\"\",FM,146.5200,"));
-    assert_eq!(from_text(&csv, ',', &[]).0, vec![ch]);
-    let (chs, errors) = from_text("Mode\tRX MHz\tName\r\nDMR\t439.125\tX\r\nFM\t\tY\r\n", '\t', &[]);
+    assert_eq!(firsts(from_text(&csv, ',', &[], false).0), vec![ch]);
+    let (chs, errors) = from_text("Mode\tRX MHz\tName\r\nDMR\t439.125\tX\r\nFM\t\tY\r\n", '\t', &[], false);
+    let chs = firsts(chs);
     assert_eq!((chs.len(), chs[0].mode, chs[0].rx_hz, chs[0].name.as_str()), (1, DMR, 439_125_000, "X"));
     assert_eq!(errors, vec!["Line 3: RX MHz is empty"]);
+
+    // Zones: every mode, power and CAN survive the zones CSV
+    let z = Zones::parse(include_bytes!("../assets/zones_test.bin")).unwrap();
+    let (back, errors) = zones_from_csv(&zones_to_csv(&z), z.current);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(back, z);
+    // A slot twice: the first row kept, the second reported; 0 W (a radio value) is read
+    let csv = "Zone,Slot,Name,RX MHz,Power\r\n1,1,A,146.5,0 W\r\n1,1,B,146.5,5 W\r\n";
+    let (back, errors) = zones_from_csv(csv, 0);
+    let a = back.slots[0][0].as_ref().unwrap();
+    assert_eq!((a.name.as_str(), a.power, errors.len()), ("A", 0, 1));
 }

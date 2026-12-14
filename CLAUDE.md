@@ -5,7 +5,7 @@ All-in-one Windows desktop app (Rust) for the **Retevis C62** handheld running
 
 1. **Flash & Backup** — get firmware from GitHub and flash it; back up / restore the radio's flash.
 2. **Settings** — read the radio's settings, change them, save / load them as a file.
-3. **Channels** — the radio's channel list (0x2C0000) as a spreadsheet: dropdowns, copy / paste with Excel, CSV, read / write in burn mode.
+3. **Channels** — the radio's channel list (0x2C0000) and its zones (memory channels, 0x380000) as a spreadsheet: dropdowns, copy / paste with Excel, CSV, read / write in burn mode.
 4. **APRS** — RX: frames the radio hears are shown and gated to APRS-IS (so they show on aprs.fi). TX: packets written in the app are transmitted by the radio. A map shows the stations heard and picks the home position.
 5. **Remote view** — live mirror of the radio's 160x128 screen, with a keypad.
 
@@ -42,6 +42,7 @@ speaks was first written there, in JavaScript / Python / C. Port from it:
 | `src/flash.rs` | Flash & Backup tab + GitHub download |
 | `src/settings.rs` | Settings tab |
 | `src/chlist.rs` | Channel list image codec (`channels.bin`, OCHL / DMRC / P25X). No UI |
+| `src/zones.rs` | Zones codec: 20 named zones x 100 memory channels at 0x380000 (192 KB). No UI |
 | `src/channels.rs` | Channels tab |
 | `src/aprs.rs` | APRS tab: AX.25, APRS-IS client, gating, position parsing, stations |
 | `src/map.rs` | The map widget: OpenStreetMap tiles, pan / zoom, markers. No APRS |
@@ -54,7 +55,7 @@ speaks was first written there, in JavaScript / Python / C. Port from it:
 - **Burn mode** (radio off → hold lower side key → on; screen stays dark): boot ROM
   speaks the cskburn SLIP protocol. Used only by the Flash & Backup and Channels tabs, which open
   the port itself for each job. Flash map: firmware `0x000000`, DSP `0x100000`,
-  settings `0x2B0000` (64 KB), channels `0x2C0000` (64 KB), calibration `0x3B0000`
+  settings `0x2B0000` (64 KB), channels `0x2C0000` (64 KB), zones `0x380000` (192 KB), calibration `0x3B0000`
   (64 KB, per unit, irreplaceable), total 4 MB.
 - **Normal mode** (radio booted): the **PC link**. Radio → PC: packets with every byte
   ≥ 0x80 (magic `DA A5 BE C3`, 7 bits per byte, CRC-16/CCITT-FALSE), mixed with ASCII
