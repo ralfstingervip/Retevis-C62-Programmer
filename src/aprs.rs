@@ -20,7 +20,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, RichText, TextEdit};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -90,21 +90,24 @@ pub fn tnc2(frame: &[u8]) -> Option<String> {
     if n < 2 || rest.len() < 2 || rest[0] & !0x10 != 0x03 || rest[1] != 0xF0 {
         return None;
     }
-    let call = |i: usize| {
+    let call = |i: usize| -> Option<String> {
         let a = &frame[i * 7..i * 7 + 7];
         let c: String = a[..6].iter().map(|b| (b >> 1) as char).collect();
         let c = c.trim_end();
-        match (a[6] >> 1) & 0x0F {
+        if c.is_empty() || !c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            return None;
+        }
+        Some(match (a[6] >> 1) & 0x0F {
             0 => c.to_string(),
             ssid => format!("{c}-{ssid}"),
-        }
+        })
     };
-    let mut s = format!("{}>{}", call(1), call(0));
+    let mut s = format!("{}>{}", call(1)?, call(0)?);
     // TNC2 marks only the last digipeater that has repeated it
     let last_h = (2..n).rfind(|i| frame[i * 7 + 6] & 0x80 != 0);
     for i in 2..n {
         s.push(',');
-        s += &call(i);
+        s += &call(i)?;
         if Some(i) == last_h {
             s.push('*');
         }
@@ -345,9 +348,19 @@ pub fn message(to: &str, text: &str, id: u32) -> Result<String, String> {
 /// `None` when this RF packet must not go to APRS-IS.
 pub fn gate_line(tnc2: &str, mycall: &str) -> Option<String> {
     let (head, info) = tnc2.split_once(':')?;
+    if head.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+        return None;
+    }
     let info = info.split(['\r', '\n', '\0']).next().unwrap_or("");
     let path = head.split_once('>')?.1;
-    let blocked = |p: &str| matches!(p.trim_end_matches('*'), "TCPIP" | "TCPXX" | "NOGATE" | "RFONLY");
+    let blocked = |p: &str| {
+        let base = p.trim_end_matches('*').split('-').next().unwrap_or("");
+        base.eq_ignore_ascii_case("TCPIP")
+            || base.eq_ignore_ascii_case("TCPXX")
+            || base.eq_ignore_ascii_case("NOGATE")
+            || base.eq_ignore_ascii_case("RFONLY")
+            || (base.len() == 3 && (base.starts_with("qA") || base.starts_with("qI")))
+    };
     if info.is_empty() || info.starts_with('?') || info.starts_with('}') || path.split(',').any(blocked) {
         return None;
     }
@@ -426,7 +439,7 @@ fn dm(s: &[u8], deg: usize, pos: u8, neg: u8) -> Option<f64> {
 /// destination, the longitude in the first three info bytes.
 fn mic_e(dest: &str, info: &[u8]) -> Option<(f64, f64)> {
     let d = dest.split('-').next()?.as_bytes();
-    if d.len() != 6 || info.len() < 3 {
+    if d.len() != 6 || info.len() < 8 || !(28..=127).contains(&info[0]) || !(28..=127).contains(&info[1]) || !(28..=127).contains(&info[2]) {
         return None;
     }
     let mut v = 0.0; // DDMMhh
@@ -448,9 +461,10 @@ fn mic_e(dest: &str, info: &[u8]) -> Option<(f64, f64)> {
     } else if (190..=199).contains(&deg) {
         deg -= 190;
     }
-    let min = (i32::from(info[1]) - 28) % 60;
+    let raw_min = i32::from(info[1]) - 28;
+    let min = if raw_min >= 60 { raw_min - 60 } else { raw_min };
     let hun = i32::from(info[2]) - 28;
-    if m >= 60.0 || !(0..=179).contains(&deg) || min < 0 || !(0..100).contains(&hun) {
+    if m >= 60.0 || !(0..=179).contains(&deg) || !(0..60).contains(&min) || !(0..100).contains(&hun) {
         return None;
     }
     let lat = lat + m / 60.0;
@@ -526,11 +540,18 @@ struct Is {
 // ponytail: no auto-reconnect; the user presses Connect again. Add a retry
 // loop with backoff in is_run's caller if unattended gating matters.
 fn is_connect(server: String, login: String, ctx: egui::Context) -> Is {
-    let (to_ui, rx) = mpsc::channel();
+    let (to_ui, rx) = mpsc::sync_channel(512);
     let (tx, from_ui) = mpsc::channel();
     std::thread::spawn(move || {
-        let say = |m| {
-            let _ = to_ui.send(m);
+        let say = |m: IsMsg| {
+            match m {
+                IsMsg::Line(_) => {
+                    let _ = to_ui.try_send(m);
+                }
+                other => {
+                    let _ = to_ui.send(other);
+                }
+            }
             ctx.request_repaint();
         };
         let why = is_run(&server, login, &from_ui, &say);
@@ -579,6 +600,7 @@ fn is_run(server: &str, login: String, from_ui: &Receiver<String>, say: &dyn Fn(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(&stream);
     let mut buf = Vec::new();
+    let mut discarding = false;
     let mut heard = Instant::now();
     loop {
         if !take(from_ui, &mut out) {
@@ -592,24 +614,30 @@ fn is_run(server: &str, login: String, from_ui: &Receiver<String>, say: &dyn Fn(
         if heard.elapsed() > IS_SILENCE {
             return "Connection lost: the server stopped answering".into();
         }
-        match reader.read_until(b'\n', &mut buf) {
+        let limit = 4097usize.saturating_sub(buf.len()).max(1) as u64;
+        match reader.by_ref().take(limit).read_until(b'\n', &mut buf) {
             Ok(0) => return "Connection lost: the server closed it".into(),
             Ok(_) if buf.ends_with(b"\n") => {
                 heard = Instant::now();
-                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                if !discarding {
+                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                    if let Some(ok) = logresp(&line) {
+                        say(IsMsg::LoggedIn(ok, line["# logresp ".len()..].to_string()));
+                    } else if !line.starts_with('#') && !line.is_empty() {
+                        say(IsMsg::Line(line));
+                    }
+                }
                 buf.clear();
-                if let Some(ok) = logresp(&line) {
-                    say(IsMsg::LoggedIn(ok, line["# logresp ".len()..].to_string()));
-                } else if !line.starts_with('#') && !line.is_empty() {
-                    say(IsMsg::Line(line));
+                discarding = false;
+            }
+            Ok(_) => {
+                if buf.len() > 4096 {
+                    buf.clear();
+                    discarding = true; // drop remainder of oversized line until next LF
                 }
             }
-            Ok(_) => {} // a partial line: the rest comes next time
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => return format!("Connection lost: {e}"),
-        }
-        if buf.len() > 4096 {
-            buf.clear(); // no line is that long: junk
         }
     }
 }
@@ -694,6 +722,8 @@ pub struct AprsTab {
     queue: VecDeque<Vec<u8>>,
     pending: Option<Pending>,
     is: Option<Is>,
+    /// Callsign used to log in to APRS-IS (used for qAR gating even if Station changes)
+    is_call: String,
     /// What the server or the connection said last
     is_status: String,
     /// Some(verified) once the server answered the login
@@ -750,6 +780,7 @@ impl AprsTab {
             queue: VecDeque::new(),
             pending: None,
             is: None,
+            is_call: String::new(),
             is_status: String::new(),
             is_login: None,
             is_failed: false,
@@ -780,6 +811,9 @@ impl AprsTab {
     /// The channel never read clear lately: (its lowest level, the level the
     /// radio keys at). The radio then holds a frame 30 s and drops it.
     fn busy(&self) -> Option<(i32, i32)> {
+        if self.rssi.len() < 3 {
+            return None;
+        }
         let (low, limit) = (*self.rssi.iter().min()?, clear_at(self.sql?));
         (low > limit).then_some((low, limit))
     }
@@ -854,10 +888,12 @@ impl AprsTab {
         let me = to_me(&text, &self.call().unwrap_or_default());
         let time = format!("{h:02}:{m:02}:{s:02}");
         if let Some((name, lat, lon)) = station {
+            let was_rf = self.stations.iter().any(|s| s.name == name && s.rf);
             self.stations.retain(|s| s.name != name);
+            let rf = tag == "RF" || was_rf;
             let from = if tag == "RF" { "heard by the radio" } else { "from the internet" };
             let hover = format!("{time} UTC, {from}\n{text}");
-            self.stations.push(Station { name, lat, lon, rf: tag == "RF", hover });
+            self.stations.push(Station { name, lat, lon, rf, hover });
             if self.stations.len() > STATIONS_MAX {
                 self.stations.remove(0);
             }
@@ -882,6 +918,7 @@ impl AprsTab {
                 }
                 IsMsg::Closed(why) => {
                     self.is = None;
+                    self.is_call.clear();
                     self.is_login = None;
                     self.is_failed = true;
                     self.is_status = why;
@@ -911,8 +948,8 @@ impl AprsTab {
                 if self.cfg.gate
                     && self.is_login == Some(true)
                     && let Some(is) = &self.is
-                    && let Ok(me) = self.call()
-                    && let Some(line) = gate_line(&text, &me)
+                    && !self.is_call.is_empty()
+                    && let Some(line) = gate_line(&text, &self.is_call)
                 {
                     let _ = is.tx.send(line);
                     self.gated += 1;
@@ -960,7 +997,8 @@ impl AprsTab {
                 {
                     let ax = self.info.get("ax").cloned().unwrap_or_default();
                     if ax == "bad" && p.tries < TRIES {
-                        p.base = n; // the line was damaged on the way: tick() sends it again
+                        p.base = n; // retry immediately on next tick
+                        p.at = Instant::now().checked_sub(CONFIRM).unwrap_or(p.at);
                     } else {
                         result = Some(ax);
                     }
@@ -975,7 +1013,8 @@ impl AprsTab {
                         self.owed += 1;
                     }
                     let note = if ax == "ok" { self.busy_note() } else { String::new() };
-                    self.tx_log(format!("radio: {}{note}", ax_words(&ax)), ax_words(&ax), WARN);
+                    let colour = if ax == "ok" { WARN } else { ERR };
+                    self.tx_log(format!("radio: {}{note}", ax_words(&ax)), ax_words(&ax), colour);
                 }
                 // ponytail: a rise is put to our frames first; the radio's own
                 // beacon keyed while ours waits is taken for ours. Fine for a log.
@@ -1097,7 +1136,11 @@ impl AprsTab {
 
     fn radio_send(&mut self, link: &Link, frame: Vec<u8>, tries: u32) {
         let Some(base) = self.axn() else {
-            self.log("TX", "radio: has not reported its APRS state (axn) yet, not sent".into());
+            self.tx_log(
+                "radio: has not reported its APRS state (axn) yet, not sent".into(),
+                "not sent: waiting for radio APRS state",
+                ERR,
+            );
             return;
         };
         link.send(&format!("@x {}", BASE64_STANDARD.encode(&frame)));
@@ -1148,7 +1191,7 @@ impl AprsTab {
             Ok(c) => c,
             Err(e) => return self.log("TX", format!("not sent: {e}")),
         };
-        let info = info.replace(['\r', '\n'], " ");
+        let info = info.replace(['\r', '\n', '\0'], " ");
         if self.cfg.via_rf {
             match self.rf_ready(link).map_err(String::from).and_then(|_| ax25_frame(&call, TOCALL, &self.cfg.path, info.as_bytes())) {
                 Ok(f) => {
@@ -1176,7 +1219,7 @@ impl AprsTab {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, link: Option<&Link>) {
-        if self.pending.is_some() || !self.queue.is_empty() || !self.edits.is_empty() {
+        if self.pending.is_some() || !self.queue.is_empty() || !self.edits.is_empty() || self.owed > 0 || self.af_sent.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(300));
         }
         // Cards on top, the log below with the height left (never under LOG_MIN):
@@ -1472,6 +1515,8 @@ impl AprsTab {
                                         weaker FM signals will no longer open it. It can be changed back on the Settings tab";
                             if ui.button(format!("Set squelch to {s}")).on_hover_text(hint).clicked() {
                                 link.send(&format!("@s sql {s}"));
+                                self.sql = Some(s);
+                                link.send("@g");
                             }
                         }
                     });
@@ -1531,6 +1576,7 @@ impl AprsTab {
                 if !idle {
                     if ui.button("Disconnect").clicked() {
                         self.is = None; // the thread sees its channel gone and closes
+                        self.is_call.clear();
                         self.is_login = None;
                         self.is_failed = false;
                         self.is_status.clear();
@@ -1589,10 +1635,11 @@ impl AprsTab {
         };
         let filter = match self.cfg.filter.trim() {
             "" => default_filter(call, self.cfg.lat, self.cfg.lon),
-            f => f.to_string(),
+            f => f.replace(['\r', '\n', '\0'], " "),
         };
         let server = self.cfg.server.trim().to_string();
         let login = format!("user {call} pass {pass} vers C62Programmer {} filter {filter}", env!("CARGO_PKG_VERSION"));
+        self.is_call = call.to_string();
         self.is_status = format!("Connecting to {server}...");
         self.is_login = None;
         self.is_failed = false;
@@ -1900,5 +1947,13 @@ mod tests {
         assert_eq!((cfg.symbol.as_str(), cfg.path.as_str(), cfg.comment.as_str(), cfg.lat), ("/[", "WIDE1-1,WIDE2-1", "0123456789abcde", 1.2346));
         assert_eq!(normalise(serde_json::from_str(r#"{"path":"wide1-1, wide2-1"}"#).unwrap()).path, "WIDE1-1,WIDE2-1");
         assert_eq!(normalise(serde_json::from_str(r#"{"path":""}"#).unwrap()).path, "");
+
+        // Security: AX.25 callsign containing CR/LF or non-alphanumeric bytes must be rejected
+        let mut bad_frame = ax25_frame("VK5URD-7", "APZ062", "WIDE1-1", b">hi").unwrap();
+        bad_frame[7] = b'\n' << 1; // inject LF in source callsign
+        assert!(tnc2(&bad_frame).is_none());
+        assert!(gate_line("VK5URD\r\n>APZ062:>hi", "MYCALL").is_none());
+        assert!(gate_line("VK5URD>APZ062,nogate-1:>hi", "MYCALL").is_none());
+        assert!(gate_line("VK5URD>APZ062,qAR,OTHER:>hi", "MYCALL").is_none());
     }
 }

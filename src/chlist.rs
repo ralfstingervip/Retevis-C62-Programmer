@@ -134,12 +134,15 @@ fn cstr(d: &[u8], base: usize, off: u32, limit: usize) -> Result<String, String>
 
 /// Checks a block's header fields shared by DMRC and P25X; returns its size.
 fn ext_block(d: &[u8], at: usize, magic: &[u8], version: usize) -> Result<Option<usize>, String> {
-    if at + EXT_HEADER > d.len() || &d[at..at + 4] != magic {
+    if at + 4 > d.len() || &d[at..at + 4] != magic {
         return Ok(None);
     }
     let name = String::from_utf8_lossy(magic);
+    if at + EXT_HEADER > d.len() {
+        return Err(format!("damaged {name} block"));
+    }
     let size = rd32(d, at + 8) as usize;
-    if rd16(d, at + 4) != version || size < EXT_HEADER || at + size > d.len() || d[at + size - 1] != 0 {
+    if rd16(d, at + 4) != version || size < EXT_HEADER || at.checked_add(size).is_none_or(|e| e > d.len()) || d[at + size - 1] != 0 {
         return Err(format!("damaged {name} block"));
     }
     if crc32(&d[at + EXT_HEADER..at + size]) != rd32(d, at + 12) {
@@ -160,6 +163,9 @@ impl List {
         }
         let nc = rd16(d, 16);
         let counts = [rd16(d, 18), rd16(d, 20), rd16(d, 22), rd16(d, 24)];
+        if counts[1] > 30 {
+            return Err("damaged channel list (too many TETRA filters)".into());
+        }
         let body: usize = HEADER + nc * 20 + counts.iter().zip(TETRA_RECS).map(|(n, (sz, _))| n * sz).sum::<usize>();
         if size > d.len() || str_at != body || str_at >= size || d[size - 1] != 0 {
             return Err("damaged channel list (bad sizes)".into());
@@ -218,11 +224,20 @@ impl List {
         if let Some(psize) = ext_block(d, ext, b"P25X", 1)? {
             let p = &d[ext..ext + psize];
             let (ntg, nrid, nsite) = (rd16(p, 6), rd16(p, 16), rd16(p, 18));
-            let sites = EXT_HEADER + ntg * 12 + nrid * 8;
-            let ccs = sites + nsite * 8;
-            let total_ccs = (0..nsite).map(|i| rd16(p, sites + i * 8 + 4) + p[sites + i * 8 + 6] as usize).max();
-            let strs = ccs + total_ccs.unwrap_or(0) * 4;
-            if nsite > 255 || strs >= psize {
+            let sites = EXT_HEADER
+                .checked_add(ntg.saturating_mul(12))
+                .and_then(|v| v.checked_add(nrid.saturating_mul(8)))
+                .ok_or("damaged P25X block (bad sizes)")?;
+            let ccs = sites.checked_add(nsite.saturating_mul(8)).ok_or("damaged P25X block (bad sizes)")?;
+            if nsite > 255 || ccs > psize {
+                return Err("damaged P25X block (bad sizes)".into());
+            }
+            let total_ccs = (0..nsite)
+                .map(|i| rd16(p, sites + i * 8 + 4) + p[sites + i * 8 + 6] as usize)
+                .max()
+                .unwrap_or(0);
+            let strs = ccs.checked_add(total_ccs.saturating_mul(4)).ok_or("damaged P25X block (bad sizes)")?;
+            if strs >= psize {
                 return Err("damaged P25X block (bad sizes)".into());
             }
             for i in 0..nsite {
@@ -368,5 +383,27 @@ mod tests {
         assert_eq!(again.channels[1].name, "Renamed");
         assert_eq!(again.channels, list.channels);
         assert_eq!(again.others(), list.others());
+
+        // Truncated DMRC header (4..19 bytes) must error, not silently drop contacts
+        let mut trunc = FIXTURE.to_vec();
+        let ochl_end = align4(rd32(&trunc, 8) as usize);
+        trunc.truncate(ochl_end + 8);
+        assert!(List::parse(&trunc).is_err());
+
+        // Malformed P25X block with oversized ntg/nrid/nsite must return Err, never panic
+        let mut bad_p25 = List::default().compile().unwrap();
+        while bad_p25.len() % 4 != 0 {
+            bad_p25.push(0);
+        }
+        let mut p25 = vec![0u8; 24];
+        p25[0..4].copy_from_slice(b"P25X");
+        p25[4..6].copy_from_slice(&1u16.to_le_bytes()); // version 1
+        p25[6..8].copy_from_slice(&100u16.to_le_bytes()); // ntg = 100 (exceeds psize!)
+        p25[8..12].copy_from_slice(&24u32.to_le_bytes()); // size = 24
+        p25[18..20].copy_from_slice(&1u16.to_le_bytes()); // nsite = 1
+        let crc = crc32(&p25[EXT_HEADER..]);
+        p25[12..16].copy_from_slice(&crc.to_le_bytes());
+        bad_p25.extend_from_slice(&p25);
+        assert!(List::parse(&bad_p25).is_err());
     }
 }

@@ -3,6 +3,56 @@
 Where the project stands, so the next session can pick it up. Update at the end
 of every session. The spec and rules are in `CLAUDE.md`.
 
+## Status (2026-12-23, session 11)
+
+Committed session 10 after a read-through of the whole diff. One regression in it fixed: an emptied
+channel list or an emptied set of zones was no longer saved, so the old one came back at the next
+start (`saved()` / `saved_zones()`, covered in `rows_as_text_round_trip`). The new reset-vector check
+in `flash_local` accepts every Ultra 62 image we have and refuses the DSP and burner files.
+`cargo test`: 13 passed, 1 ignored. **Not run on a radio**, and burn-mode writes changed (`write_frame`).
+
+## Status (2026-12-15, end of session 10)
+
+**Session 10: 12-Subagent Full Ecosystem Audit & Surgical Remediation (uncommitted).** Strictly
+offline audit and remediation pass across every module; `cargo test` passes (**13 passed, 0 failed,
+1 ignored**), `cargo clippy --all-targets` exits 0 (0 new warnings), and `target\release\c62-programmer.exe`
+rebuilt (`25,615,360 B`, 2026-12-15 22:16). Nothing run on a radio or against APRS-IS.
+
+- **`src/burn.rs`**: Fixed Windows 20 ms serial write timeout aborting 4 KB SLIP writes (`write_frame()`
+  with 3 s deadline retrying `Ok(0)`/`TimedOut`/`Interrupted`/`WouldBlock`); replaced `pclink_heard`
+  buffer with 4-byte sliding `PclinkSniffer` active in both `refuse_normal_mode()` and `sync()`;
+  hardened `Slip::feed` (`!self.escaped` on `END`), added `FULL_SIZE` `checked_add` bounds in
+  `flash_write`/`flash_read`/`flash_md5`, raised `FLASH_DATA` timeout to 2000 ms, logged underlying OS
+  errors; added `normal_mode_detected` unit test.
+- **`src/flash.rs` & `src/main.rs`**: Guarded `FlashTab::start` against concurrent jobs and excluded
+  `Connect`/port picker while burning; replaced background-thread `rfd::MessageDialog` in `restore_full`
+  with in-app egui modal (`cal_prompt`) + monotonic progress bar; prevented viewport close during active
+  burn jobs; added atomic temp+sync+rename writes and partial backup cleanup; hardened `flash_local`
+  (rejects burner/dsp/settings/cal/magic headers & checks Cortex-M reset vector) and `restore_settings`
+  (rejects channel/zone magic, blank images, and radio calibration MD5 match); cached
+  `latest_full_backup()` for 2 s with invalidation; emitted `Event::Closed` and cleared `link_error` on
+  manual Disconnect/port change; synced gitignored `firmware/manifest.json` to v2.4.0.
+- **`src/chlist.rs`, `src/zones.rs`, `src/channels.rs`**: Checked `nsite`/`ccs` bounds before indexing
+  P25 sites and `counts[1] <= 30`; errored on truncated 4..19 B `DMRC`/`P25X` headers; clamped zone
+  `current`, ASCII names, and TX power to `<= 5.0 W` (50); stripped UTF-8 BOM in CSV import; fixed
+  `paste()` empty/full-zone edge cases with Yes/No overwrite confirm; added Yes/No confirm on Channel
+  List Write; pruned non-applicable `bad` cells on dropdown change; gated Zones `Save .bin` and CSV
+  exports on `bad.is_empty()`; preserved empty named zones in CSV round-trips; guarded bad 0-channel CSV
+  from wiping the list; salted table/cell IDs by `(zones_view, zone)` and prevented background Read from
+  clobbering the inactive view; added regression tests.
+- **`src/pclink.rs`, `src/settings.rs`, `src/remote.rs`**: Added `tx_queued()` counter so Settings
+  pending deadline waits until queued `@s` lines drain; waited for `key_free` before leading `\n` on
+  `@k`; added `Settings::reset()` on disconnect; skipped non-string/non-number JSON values in `load()`;
+  rejected `diml` 1..4, fixed `Coord` `unsigned_abs()`, uppercased `call`, omitted `DEAD` keys on save;
+  mapped `"G" => "PAGER"`, folded `"tdcs"` into `"tt"`, fixed `dec` u32 overflow, pixel-snapped only
+  `rect.min`, fixed empty `ch` formatting; added wide-RLE test.
+- **`src/aprs.rs` & `src/map.rs`**: Strict ASCII AX.25 callsign validation in `tnc2()` and hardened
+  `gate_line()` against control chars & case/SSID bypass of `NOGATE`/`RFONLY`/`TCPIP`/`TCPXX`/`qA*`/`qI*`;
+  bounded `is_run()` reads + `sync_channel(512)` backpressure; fixed `ax == "bad"` retry, squelch
+  button state sync, recorded login `is_call` for `,qAR,`, tightened `mic_e()`, stripped `\0`, fixed
+  repaint & `busy()` edge cases; guarded map click/Mercator bounds and PNG `<= 512×512` size before
+  decode; added AX.25 injection & `gate_line` tests.
+
 ## Status (2026-12-15, end of session 9)
 
 **Session 9: Channel Zones** (firmware feature, spec `..\20261207 Retevis C62\zones_design.md`,

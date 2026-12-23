@@ -5,7 +5,7 @@
 use eframe::egui;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ pub struct Link {
     commands: mpsc::Sender<String>,
     events: mpsc::Receiver<Event>,
     stop: Arc<AtomicBool>,
+    queued: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -56,8 +57,10 @@ impl Link {
         let (ev_tx, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
-        let thread = std::thread::spawn(move || run(serial, cmd_rx, ev_tx, stop2, ctx));
-        let link = Link { commands, events, stop, thread: Some(thread) };
+        let queued = Arc::new(AtomicUsize::new(0));
+        let queued2 = queued.clone();
+        let thread = std::thread::spawn(move || run(serial, cmd_rx, ev_tx, stop2, queued2, ctx));
+        let link = Link { commands, events, stop, queued, thread: Some(thread) };
         link.send("@g");
         link.send("@v");
         Ok(link)
@@ -65,7 +68,15 @@ impl Link {
 
     /// Queue one command line, e.g. "@k up" or "@s bri 50". Never blocks.
     pub fn send(&self, line: &str) {
-        let _ = self.commands.send(line.to_string());
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if self.commands.send(line.to_string()).is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Number of queued/in-flight command lines not yet completely written.
+    pub fn tx_queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
     }
 
     /// Everything received since the last call. Never blocks.
@@ -103,6 +114,7 @@ fn run(
     commands: mpsc::Receiver<String>,
     events: mpsc::Sender<Event>,
     stop: Arc<AtomicBool>,
+    queued: Arc<AtomicUsize>,
     ctx: egui::Context,
 ) {
     let mut demux = Demux::default();
@@ -112,6 +124,7 @@ fn run(
     // when the next LF comes ("@s bri 5" of "@s bri 50", part of an "@x"
     // frame): on stop, the line being sent is finished first.
     let mut mid_line = false;
+    let mut leading_lf = false;
     // The radio holds an "@k" key 150 ms (900 ms long, pclink_cmd_c62.c);
     // the next "@k" before it is let go only makes that press longer, so it
     // waits (on the radio, 100 ms apart lost a key, 170 ms did not)
@@ -125,8 +138,9 @@ fn run(
         if !stopping {
             out.extend(commands.try_iter().flat_map(|l| line_bytes(&l)));
         }
+        let key_lead = !mid_line && out.iter().take(4).eq(b"\n@k ".iter());
         let key_next = !mid_line && out.iter().take(3).eq(b"@k ".iter());
-        let wait = key_next && Instant::now() < key_free;
+        let wait = (key_lead || key_next) && Instant::now() < key_free;
         if !wait && let Some(b) = out.pop_front() {
             if key_next {
                 let end = out.iter().position(|&c| c == b'\n').unwrap_or(out.len());
@@ -136,7 +150,24 @@ fn run(
             if let Err(e) = port.write_all(&[b]) {
                 break format!("Connection lost (writing): {e}");
             }
-            mid_line = b != b'\n';
+            if b == b'\n' {
+                if mid_line {
+                    // Trailing LF of a completed command line
+                    let _ = queued.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+                } else {
+                    // Leading LF: if the line was empty, the next byte is the trailing LF
+                    if leading_lf {
+                        let _ = queued.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+                        leading_lf = false;
+                    } else {
+                        leading_lf = true;
+                    }
+                }
+                mid_line = false;
+            } else {
+                leading_lf = false;
+                mid_line = true;
+            }
             if let (b'\n', Some(ms)) = (b, key_hold) {
                 key_free = Instant::now() + Duration::from_millis(ms + KEY_GAP_MS);
                 key_hold = None;

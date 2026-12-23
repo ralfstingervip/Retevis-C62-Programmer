@@ -85,7 +85,7 @@ struct Slip {
 impl Slip {
     fn feed(&mut self, b: u8) -> Option<Vec<u8>> {
         if b == END {
-            let frame = (self.in_frame && !self.buf.is_empty()).then(|| std::mem::take(&mut self.buf));
+            let frame = (self.in_frame && !self.escaped && !self.buf.is_empty()).then(|| std::mem::take(&mut self.buf));
             self.buf.clear();
             self.escaped = false;
             self.in_frame = true;
@@ -118,11 +118,35 @@ impl Slip {
     }
 }
 
-/// The PC link's packet magic in `bytes`. Link bytes are all >= 0x80 and
-/// the radio's ASCII debug text can land between them, so skip the text.
-fn pclink_heard(bytes: &[u8]) -> bool {
-    let link: Vec<u8> = bytes.iter().copied().filter(|&b| b >= 0x80).collect();
-    link.windows(4).any(|w| w == [0xDA, 0xA5, 0xBE, 0xC3])
+const NORMAL_MODE_ERR: &str = "The radio is switched on normally, not in burn mode. Turn it off, hold the lower side key (below PTT), turn it on (the screen must stay dark), release after 1 second, and try again.";
+
+/// Streaming detector for PC link packet magic (DA A5 BE C3). Link bytes are
+/// all >= 0x80 and ASCII debug text can land between them, so skip < 0x80.
+#[derive(Default)]
+struct PclinkSniffer {
+    win: [u8; 4],
+    len: usize,
+}
+
+impl PclinkSniffer {
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &b in bytes {
+            if b < 0x80 {
+                continue;
+            }
+            if self.len < 4 {
+                self.win[self.len] = b;
+                self.len += 1;
+            } else {
+                self.win.copy_within(1..4, 0);
+                self.win[3] = b;
+            }
+            if self.len == 4 && self.win == [0xDA, 0xA5, 0xBE, 0xC3] {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Request packet: [0x00, cmd, len u16 LE, checksum u32 LE, payload...]
@@ -137,6 +161,8 @@ fn request(cmd: u8, payload: &[u8], checksum: u32) -> Vec<u8> {
 pub struct Burner {
     port: Box<dyn serialport::SerialPort>,
     slip: Slip,
+    sniffer: PclinkSniffer,
+    detect_normal: bool,
     frames: VecDeque<Vec<u8>>,
     log: Box<dyn FnMut(&str) + Send>,
 }
@@ -148,12 +174,20 @@ impl Burner {
         log(&format!("Opening {port_name} at {BAUD} baud..."));
         let mut port = serialport::new(port_name, BAUD)
             .timeout(Duration::from_millis(20))
+            .dtr_on_open(true)
             .open()
             .map_err(|e| format!("Could not open the serial port ({e}). Close any other apps using the cable (such as CHIRP, CPS, or the PC link), unplug and re-plug the cable, and try again."))?;
         // Web Serial (the reference) asserts DTR and RTS on open; do the same.
         let _ = port.write_data_terminal_ready(true);
         let _ = port.write_request_to_send(true);
-        let mut b = Burner { port, slip: Slip::default(), frames: VecDeque::new(), log };
+        let mut b = Burner {
+            port,
+            slip: Slip::default(),
+            sniffer: PclinkSniffer::default(),
+            detect_normal: true,
+            frames: VecDeque::new(),
+            log,
+        };
         b.say("Waiting for radio in Burn Mode...");
         b.refuse_normal_mode()?;
         b.sync(10_000).map_err(|e| {
@@ -163,6 +197,7 @@ impl Burner {
                 e
             }
         })?;
+        b.detect_normal = false;
         b.say("Connected to radio bootloader.");
         Ok(b)
     }
@@ -172,17 +207,21 @@ impl Burner {
     /// In normal mode the radio sends a PC link status at least once a
     /// second; in burn mode it stays silent until synced.
     fn refuse_normal_mode(&mut self) -> Result<(), String> {
-        let mut heard = Vec::new();
         let mut buf = [0u8; 1024];
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
             match self.port.read(&mut buf) {
-                Ok(n) => heard.extend_from_slice(&buf[..n]),
-                Err(e) if e.kind() == ErrorKind::TimedOut => {}
-                Err(_) => return Err(LINK_LOST.into()),
-            }
-            if pclink_heard(&heard) {
-                return Err("The radio is switched on normally, not in burn mode. Turn it off, hold the lower side key (below PTT), turn it on (the screen must stay dark), release after 1 second, and try again.".into());
+                Ok(n) if n > 0 => {
+                    if self.sniffer.feed(&buf[..n]) {
+                        return Err(NORMAL_MODE_ERR.into());
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                Err(e) => {
+                    self.say(&format!("Serial read error: {e}"));
+                    return Err(LINK_LOST.into());
+                }
             }
         }
         Ok(())
@@ -199,6 +238,37 @@ impl Burner {
         self.slip = Slip::default();
     }
 
+    /// Write a whole SLIP frame. On Windows `serialport` shares the 20 ms read
+    /// timeout with `WriteFile`, while a 4 KB block needs ~360-715 ms to drain
+    /// at 115200 baud, so retry `Ok(0)` / `TimedOut` up to a generous deadline.
+    fn write_frame(&mut self, mut buf: &[u8]) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !buf.is_empty() {
+            match self.port.write(buf) {
+                Ok(0) => {
+                    if Instant::now() >= deadline {
+                        self.say("Serial write timed out (TX buffer full).");
+                        return Err(LINK_LOST.into());
+                    }
+                    sleep(Duration::from_millis(2));
+                }
+                Ok(n) => buf = &buf[n..],
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        self.say(&format!("Serial write timed out: {e}"));
+                        return Err(LINK_LOST.into());
+                    }
+                    sleep(Duration::from_millis(2));
+                }
+                Err(e) => {
+                    self.say(&format!("Serial write error: {e}"));
+                    return Err(LINK_LOST.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn next_frame(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>, String> {
         let mut buf = [0u8; 1024];
         loop {
@@ -210,14 +280,20 @@ impl Burner {
             }
             match self.port.read(&mut buf) {
                 Ok(n) => {
+                    if self.detect_normal && self.sniffer.feed(&buf[..n]) {
+                        return Err(NORMAL_MODE_ERR.into());
+                    }
                     for &b in &buf[..n] {
                         if let Some(f) = self.slip.feed(b) {
                             self.frames.push_back(f);
                         }
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::TimedOut => {}
-                Err(_) => return Err(LINK_LOST.into()),
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                Err(e) => {
+                    self.say(&format!("Serial read error: {e}"));
+                    return Err(LINK_LOST.into());
+                }
             }
         }
     }
@@ -225,9 +301,8 @@ impl Burner {
     /// Send a command; return the response data (after the 8-byte header)
     /// of the first response with the same command, or None on timeout.
     fn send_raw(&mut self, cmd: u8, payload: &[u8], chk: u32, timeout_ms: u64) -> Result<Option<Vec<u8>>, String> {
-        self.port
-            .write_all(&slip_encode(&request(cmd, payload, chk)))
-            .map_err(|_| LINK_LOST.to_string())?;
+        let encoded = slip_encode(&request(cmd, payload, chk));
+        self.write_frame(&encoded)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while let Some(f) = self.next_frame(deadline)? {
             if f.len() >= 8 && f[0] == 0x01 && f[1] == cmd {
@@ -300,7 +375,7 @@ impl Burner {
         if data.is_empty() {
             return Err("Cannot write empty data to flash.".into());
         }
-        if addr as usize + data.len() > FULL_SIZE {
+        if (addr as usize).checked_add(data.len()).is_none_or(|end| end > FULL_SIZE) {
             return Err(format!("Write at 0x{addr:x} ({} bytes) exceeds 4 MB flash boundary.", data.len()));
         }
         let total = data.len();
@@ -314,7 +389,7 @@ impl Burner {
             let chk = xor_checksum(block);
             let n = seq + 1;
             for attempt in 0..=MAX_RETRIES {
-                let resp = self.send_raw(FLASH_DATA, &payload, chk, 1000)?;
+                let resp = self.send_raw(FLASH_DATA, &payload, chk, 2000)?;
                 match &resp {
                     Some(d) if d.len() >= 2 && d[0] == 0 => break,
                     None if attempt < MAX_RETRIES => self.say(&format!("Retrying block {n}/{blocks} (timeout)...")),
@@ -346,6 +421,9 @@ impl Burner {
 
     /// The radio's own MD5 of a flash region.
     pub fn flash_md5(&mut self, addr: u32, len: usize) -> Result<[u8; 16], String> {
+        if len == 0 || (addr as usize).checked_add(len).is_none_or(|end| end > FULL_SIZE) {
+            return Err(format!("MD5 range 0x{addr:x} ({len} bytes) is outside 4 MB flash."));
+        }
         let timeout = len.div_ceil(1 << 20).max(1) as u64 * 1500;
         let d = self.command(FLASH_MD5, &pack(&[addr, len as u32, 0, 0]), 0, timeout, "FLASH_MD5")?;
         if d.len() < 18 {
@@ -358,6 +436,9 @@ impl Burner {
     pub fn flash_read(&mut self, addr: u32, len: usize, progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<u8>, String> {
         if len == 0 {
             return Err("Read length must be positive.".into());
+        }
+        if (addr as usize).checked_add(len).is_none_or(|end| end > FULL_SIZE) {
+            return Err(format!("Read at 0x{addr:x} ({len} bytes) exceeds 4 MB flash boundary."));
         }
         let mut out = Vec::with_capacity(len);
         let mut reported = 0;
@@ -452,11 +533,22 @@ fn slip_and_request() {
     let frames: Vec<_> = stream.iter().filter_map(|&b| slip.feed(b)).collect();
     assert_eq!(frames, vec![pkt, vec![0xDB]]);
     assert_eq!(xor_checksum(&[0xEF]), 0);
+    // malformed escape right before END must be discarded, not emitted truncated
+    let mut bad_slip = Slip::default();
+    let bad: Vec<_> = [END, 0x01, ESC, END, 0x02, END].iter().filter_map(|&b| bad_slip.feed(b)).collect();
+    assert_eq!(bad, vec![vec![0x02]]);
 }
 
 #[test]
 fn normal_mode_detected() {
-    assert!(pclink_heard(b"boot\r\n\xDA\xA5dsp: ok\n\xBE\xC3\x81\x82"));
-    assert!(!pclink_heard(&slip_encode(&[0x01, SYNC, 2, 0, 0, 0, 0, 0, 0, 0])));
-    assert!(!pclink_heard(b"\xDA\xA5\xBE"));
+    let mut s = PclinkSniffer::default();
+    assert!(s.feed(b"boot\r\n\xDA\xA5dsp: ok\n\xBE\xC3\x81\x82"));
+    // Split across read chunks (as during sync)
+    let mut s2 = PclinkSniffer::default();
+    assert!(!s2.feed(b"\xDA\xA5"));
+    assert!(s2.feed(b"log\n\xBE\xC3"));
+    let mut s3 = PclinkSniffer::default();
+    assert!(!s3.feed(&slip_encode(&[0x01, SYNC, 2, 0, 0, 0, 0, 0, 0, 0])));
+    let mut s4 = PclinkSniffer::default();
+    assert!(!s4.feed(b"\xDA\xA5\xBE"));
 }

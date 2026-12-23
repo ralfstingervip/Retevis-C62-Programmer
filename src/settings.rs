@@ -150,9 +150,9 @@ fn valid(key: &str, kind: &Kind, v: &str) -> bool {
     let num = v.parse::<i64>().ok();
     match kind {
         Check => v == "0" || v == "1",
-        Num(min, max) => num.is_some_and(|n| (*min..=*max).contains(&n)),
+        Num(min, max) => num.is_some_and(|n| (*min..=*max).contains(&n) && !(key == "diml" && (1..5).contains(&n))),
         Pick(names) | Order(names, _) => num.is_some_and(|n| (0..names.len() as i64).contains(&n)),
-        Coord(limit) => num.is_some_and(|n| n.abs() as f64 <= limit * 10000.0),
+        Coord(limit) => num.is_some_and(|n| n.unsigned_abs() <= (*limit as u64) * 10_000),
         // Printable ASCII, no tab; the callsign not empty
         Text(max) => {
             v.len() <= *max && v.bytes().all(|b| (0x20..=0x7e).contains(&b)) && (key != "call" || !v.is_empty())
@@ -200,23 +200,41 @@ impl SettingsTab {
         }
     }
 
+    /// Clear radio/edit/pending state on disconnect (preserving search filter).
+    fn reset(&mut self) {
+        self.radio.clear();
+        self.edit.clear();
+        self.pending.clear();
+        self.message.0.clear();
+    }
+
     pub fn on_event(&mut self, ev: &Event) {
+        if matches!(ev, Event::Closed(_)) {
+            self.reset();
+            return;
+        }
         let Event::Settings(f) = ev else { return };
         // The radio answers every "@s" with its settings, taken or not. A
         // packet from before the command had gone out says nothing yet.
         let now = Instant::now();
         let mut refused = Vec::new();
+        let mut refused_lines = Vec::new();
         self.pending.retain(|k, (v, due)| match f.get(k) {
             Some(r) if r == v => false,
             _ if now < *due => true,
             r => {
                 refused.push(k.clone());
                 let has = r.map_or("nothing".into(), |r| shown(k, r));
-                let line = format!("{} {} (the radio has {has})", label_of(k), shown(k, v));
-                self.message = (format!("Not taken by the radio: {line}"), crate::ERR);
+                refused_lines.push(format!("{} {} (the radio has {has})", label_of(k), shown(k, v)));
                 false
             }
         });
+        if !refused_lines.is_empty() {
+            let n = refused_lines.len();
+            refused_lines.truncate(3);
+            let more = if n > 3 { format!(" (+{} more)", n - 3) } else { String::new() };
+            self.message = (format!("Not taken by the radio: {}{more}", refused_lines.join("; ")), crate::ERR);
+        }
         // Editors follow the radio, except an edit in progress or on its way
         let old = std::mem::replace(&mut self.radio, f.clone());
         for (k, v) in f {
@@ -230,7 +248,9 @@ impl SettingsTab {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, link: Option<&Link>) {
         let Some(link) = link else {
-            self.pending.clear();
+            if !self.radio.is_empty() || !self.pending.is_empty() {
+                self.reset();
+            }
             crate::empty_state(
                 ui,
                 "Not connected",
@@ -238,6 +258,16 @@ impl SettingsTab {
             );
             return;
         };
+        if link.tx_queued() > 0 {
+            // Still draining queued commands on the serial thread: keep pending
+            // deadlines ahead so Windows timer granularity cannot cause false "Not taken".
+            let floor = Instant::now() + GRACE;
+            for (_, due) in self.pending.values_mut() {
+                if *due < floor {
+                    *due = floor;
+                }
+            }
+        }
         self.ask_if_late(link, ui.ctx());
         let have = !self.radio.is_empty();
 
@@ -365,9 +395,13 @@ impl SettingsTab {
                     .then(|| order[i].to_string())
             }
             (Num(min, max), Some(mut n)) => {
+                let prev = n;
                 let r = ui.add_sized(size, egui::DragValue::new(&mut n).range(*min..=*max).update_while_editing(false));
+                if key == "diml" && (1..5).contains(&n) {
+                    n = if n > prev { 5 } else { 0 };
+                }
                 *value = n.to_string();
-                (r.drag_stopped() || r.lost_focus()).then(|| value.clone()).filter(|v| *v != radio)
+                (r.drag_stopped() || r.lost_focus()).then(|| value.clone()).filter(|v| *v != radio && valid(key, kind, v))
             }
             (Coord(limit), Some(n)) => {
                 let mut deg = n as f64 / 10000.0;
@@ -408,8 +442,8 @@ impl SettingsTab {
     fn send(&mut self, link: &Link, key: &str, value: String) {
         let line = format!("@s {key} {value}");
         let now = Instant::now();
-        // 2 ms a byte in pclink.rs, and a little for the reads between them
-        self.queue_end = self.queue_end.max(now) + Duration::from_millis(3 * (line.len() as u64 + 1));
+        // Leading + trailing LF = line.len() + 2 bytes, paced in pclink.rs
+        self.queue_end = self.queue_end.max(now) + Duration::from_millis(3 * (line.len() as u64 + 2));
         link.send(&line);
         self.message.0.clear(); // an old "Not taken" is not about this one
         self.edit.insert(key.to_string(), value.clone());
@@ -433,7 +467,8 @@ impl SettingsTab {
             .add_filter("JSON", &["json"])
             .set_file_name("c62_settings.json")
             .save_file()?;
-        let json = serde_json::to_string_pretty(&self.radio).unwrap_or_default();
+        let clean: Fields = self.radio.iter().filter(|(k, _)| !DEAD.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let json = serde_json::to_string_pretty(&clean).unwrap_or_default();
         Some(match std::fs::write(&path, json) {
             Ok(()) => (format!("Saved {}", path.display()), crate::OK),
             Err(e) => (format!("Could not save {}: {e}", path.display()), crate::ERR),
@@ -454,11 +489,17 @@ impl SettingsTab {
         };
         let (mut sent, mut skipped) = (0, Vec::new());
         for (k, v) in map.into_iter().filter(|(k, _)| !DEAD.contains(&k.as_str())) {
-            let v = match v {
-                serde_json::Value::String(s) => s,
-                serde_json::Value::Number(n) => n.to_string(),
-                _ => String::new(),
+            let Some(mut v) = (match v {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            }) else {
+                skipped.push(k);
+                continue;
             };
+            if k == "call" {
+                v.make_ascii_uppercase();
+            }
             match self.radio.get(&k) {
                 Some(r) if valid(&k, kind_of(&k), &v) => {
                     if *r != v {

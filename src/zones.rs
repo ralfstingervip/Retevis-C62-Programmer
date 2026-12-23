@@ -155,13 +155,13 @@ fn encode(ch: &Channel) -> [u8; REC] {
         "" => format!("{}.{:05}", ch.rx_hz / 1_000_000, ch.rx_hz % 1_000_000 / 10),
         n => n.to_string(),
     };
-    for (i, b) in name.bytes().take(15).enumerate() {
+    for (i, b) in name.bytes().filter(|b| (0x20..=0x7E).contains(b)).take(15).enumerate() {
         r[i] = b;
     }
     r[16..20].copy_from_slice(&ch.rx_hz.to_le_bytes());
     r[20..24].copy_from_slice(&ch.tx_hz.to_le_bytes());
     let mut f = USED | if ch.bw != 0 { WIDE } else { 0 };
-    r[27] = ch.power;
+    r[27] = ch.power.min(50);
     r[28] = ch.mode & 0x7F | if ch.flags & chlist::RX_ONLY != 0 { RX_ONLY } else { 0 };
     match ch.mode {
         FM => {
@@ -239,9 +239,9 @@ impl Zones {
             sector(&mut out[i * 2 * SECTOR..], b"OZCH", [1, i as u8, SLOTS as u8, 0], 1, &body);
         }
         let mut body = vec![0u8; NAMES_BODY];
-        body[0] = self.current;
+        body[0] = self.current.min((ZONES - 1) as u8);
         for (i, n) in self.names.iter().enumerate() {
-            for (j, b) in n.bytes().take(15).enumerate() {
+            for (j, b) in n.bytes().filter(|b| (0x20..=0x7E).contains(b)).take(15).enumerate() {
                 body[16 + i * 16 + j] = b;
             }
         }

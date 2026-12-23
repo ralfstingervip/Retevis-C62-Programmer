@@ -391,10 +391,17 @@ fn value(k: &str, v: &str, s: &Fields) -> String {
         "bw" => num(10.0, "kHz"),
         "pw" => num(1000.0, "W"),
         "st" => num(1000.0, "kHz"),
-        "tt" => tone("tte"),
+        "tt" => {
+            let t = tone("tte");
+            if t != "off" && s.get("tdcs").is_some_and(|d| d == "1") {
+                format!("DCS {t}")
+            } else {
+                t
+            }
+        }
         "rt" => tone("rte"),
         "sl" => format!("{v} / 11"),
-        "dec" => v.parse::<u32>().map_or(v.to_string(), |n| format!("{} %", n * 100 / 255)),
+        "dec" => v.parse::<u32>().map_or(v.to_string(), |n| format!("{} %", u64::from(n.min(255)) * 100 / 255)),
         "t" => {
             let Ok(ms) = v.parse::<u64>() else { return v.to_string() };
             let s = ms / 1000;
@@ -573,7 +580,7 @@ impl RemoteTab {
                     .show(ui, |ui| {
                         use egui::emath::GuiRounding;
                         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                        let rect = rect.round_to_pixels(ui.pixels_per_point());
+                        let rect = Rect::from_min_size(rect.min.round_to_pixels(ui.pixels_per_point()), size);
                         let p = ui.painter();
                         match &self.texture {
                             Some(t) if self.shown => {
@@ -685,6 +692,7 @@ impl RemoteTab {
                     "Y" => "YSF",
                     "S" => "D-STAR",
                     " " => "APRS",
+                    "G" => "PAGER",
                     m => m,
                 };
                 egui::Frame::new()
@@ -705,9 +713,11 @@ impl RemoteTab {
                 ui.label(RichText::new(mhz(f)).monospace().size(28.0).strong());
             }
             let vfo = get("vm") == Some("0");
-            let name = get("ch").unwrap_or(if vfo { "VFO" } else { "Memory channel" });
-            let line = match get("cn") {
-                Some(cn) if !vfo && cn != "0" && get("ch").is_some() => format!("Channel {cn} · {name}"),
+            let ch_name = get("ch").filter(|s| !s.is_empty());
+            let name = ch_name.unwrap_or(if vfo { "VFO" } else { "Memory channel" });
+            let line = match (get("cn").filter(|&cn| !vfo && cn != "0"), ch_name) {
+                (Some(cn), Some(n)) => format!("Channel {cn} · {n}"),
+                (Some(cn), None) => format!("Channel {cn}"),
                 _ => name.to_string(),
             };
             ui.label(RichText::new(line).color(MUTED));
@@ -777,6 +787,16 @@ mod tests {
         assert_eq!(px(&s, 24, 31), [0, 0, 0, 255]);
         assert_eq!(px(&s, 20, 32), [0, 0, 0, 255]);
         assert_eq!(px(&s, 10, 3), [0, 0, 0, 255], "a frame starts black");
+
+        // Wide runs (p[0] == 1): 2 bytes per run (count-1, idx), multi-row
+        let mut s2 = Screen::new();
+        let p_wide = vec![1, 160, 128, 2, 0x00, 0x00, 0x1F, 0x00, 4, 9, 0, 4, 1, 144, 0, 5, 159, 1];
+        assert!(s2.screen_rle(&p_wide));
+        assert_eq!(px(&s2, 10, 4), [0, 0, 255, 255]);
+        assert_eq!(px(&s2, 14, 4), [0, 0, 255, 255]);
+        assert_eq!(px(&s2, 15, 4), [0, 0, 0, 255]);
+        assert_eq!(px(&s2, 0, 5), [0, 0, 255, 255]);
+        assert_eq!(px(&s2, 159, 5), [0, 0, 255, 255]);
 
         // Text: fonts parse and draw something
         s.text(1, 0, 10, 0, 127, 160, [255, 255, 255, 255], b"A");

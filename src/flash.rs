@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BASE_URL: &str = "https://raw.githubusercontent.com/ralfstingervip/Retevis-C62-Ultra62/main/docs/firmware/";
 
@@ -58,6 +58,10 @@ struct Shared {
     /// How the last job ended: its closing message
     result: Option<Result<String, String>>,
     manifest: Option<Manifest>,
+    manifest_offline: bool,
+    /// Pending calibration-mismatch prompt routed to the UI thread so it never
+    /// opens behind the window. Sends Some(true)=keep radio cal, Some(false)=overwrite, None=cancel.
+    cal_prompt: Option<(String, std::sync::mpsc::SyncSender<Option<bool>>)>,
 }
 
 /// A job thread that panicked must not take the tab down with it.
@@ -70,6 +74,26 @@ fn lock(sh: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 pub(crate) struct Job {
     sh: Arc<Mutex<Shared>>,
     ctx: egui::Context,
+}
+
+fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let res = fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl Job {
@@ -92,19 +116,23 @@ impl Job {
     fn fetch_manifest(&self) -> Result<Manifest, String> {
         let cached = Path::new("firmware").join("manifest.json");
         let parse = |b: &[u8]| serde_json::from_slice::<Manifest>(b).map_err(|e| format!("Firmware manifest is not valid: {e}"));
-        let m = match http_get("manifest.json", "Firmware manifest") {
+        let (m, offline) = match http_get("manifest.json", "Firmware manifest") {
             Ok(b) => {
                 let m = parse(&b)?;
-                let _ = fs::create_dir_all("firmware").and_then(|_| fs::write(&cached, &b));
-                m
+                let _ = atomic_write(&cached, &b);
+                (m, false)
             }
             Err(e) => {
                 let b = fs::read(&cached).map_err(|_| e.clone())?;
                 self.log(&format!("{e} Using the firmware list saved earlier."));
-                parse(&b)?
+                (parse(&b)?, true)
             }
         };
-        lock(&self.sh).manifest = Some(m.clone());
+        {
+            let mut s = lock(&self.sh);
+            s.manifest = Some(m.clone());
+            s.manifest_offline = offline;
+        }
         Ok(m)
     }
 
@@ -139,8 +167,7 @@ impl Job {
                 "Downloaded {label} failed integrity check (expected {want}, got {got}). Please try again."
             ));
         }
-        fs::create_dir_all("firmware")
-            .and_then(|_| fs::write(&path, &b))
+        atomic_write(&path, &b)
             .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
         Ok(b)
     }
@@ -176,18 +203,39 @@ fn http_get(file: &str, label: &str) -> Result<Vec<u8>, String> {
     resp.body_mut().read_to_vec().map_err(fail)
 }
 
-/// File name of the newest 4 MB file in backups/, if there is one.
+static BACKUP_CACHE: std::sync::OnceLock<Mutex<(Option<Instant>, Option<String>)>> = std::sync::OnceLock::new();
+
+/// File name of the newest 4 MB `.bin` file in backups/, cached for 2 s to
+/// avoid hitting the filesystem at 60 Hz during UI animations.
 pub(crate) fn latest_full_backup() -> Option<String> {
-    fs::read_dir("backups")
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            (m.is_file() && m.len() == burn::FULL_SIZE as u64)
-                .then(|| (m.modified().ok(), e.file_name().to_string_lossy().into_owned()))
-        })
-        .max()
-        .map(|(_, name)| name)
+    let cache = BACKUP_CACHE.get_or_init(|| Mutex::new((None, None)));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = g.0
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return g.1.clone();
+    }
+    let found = fs::read_dir("backups")
+        .ok()
+        .and_then(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let is_bin = e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("bin"));
+                    let m = e.metadata().ok()?;
+                    (is_bin && m.is_file() && m.len() == burn::FULL_SIZE as u64)
+                        .then(|| (m.modified().ok(), e.file_name().to_string_lossy().into_owned()))
+                })
+                .max()
+                .map(|(_, name)| name)
+        });
+    *g = (Some(Instant::now()), found.clone());
+    found
+}
+
+fn invalidate_backup_cache() {
+    if let Some(cache) = BACKUP_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
+    }
 }
 
 /// backups/<prefix>-YYYY-MM-DD.bin; adds the time if that exists. Never overwrites.
@@ -198,10 +246,16 @@ fn save_backup(prefix: &str, data: &[u8]) -> Result<PathBuf, String> {
     if path.exists() {
         path = dir.join(format!("{prefix}-{y:04}-{mo:02}-{d:02}-{h:02}{mi:02}{s:02}.bin"));
     }
-    fs::create_dir_all(&dir)
+    let res = fs::create_dir_all(&dir)
         .and_then(|_| fs::OpenOptions::new().write(true).create_new(true).open(&path))
-        .and_then(|mut f| f.write_all(data))
-        .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+        .and_then(|mut f| {
+            f.write_all(data)?;
+            f.sync_all()
+        });
+    if let Err(e) = res {
+        let _ = fs::remove_file(&path);
+        return Err(format!("Could not save {}: {e}", path.display()));
+    }
     Ok(path)
 }
 
@@ -270,13 +324,35 @@ fn flash_github(j: &Job, port: &str, variant: &str) -> Result<String, String> {
 
 fn flash_local(j: &Job, port: &str, path: &Path) -> Result<String, String> {
     let fw = read_file(path, |n| n > 0 && n <= burn::IMAGE_MAX, "a firmware image must be 1 to 1,048,576 bytes")?;
-    let stub = j.stub()?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let lower = name.to_lowercase();
+    if lower.starts_with("burner") || lower.starts_with("dsp") || lower.starts_with("c62-settings") || lower.starts_with("c62-calibration") {
+        return Err(format!("{name} is not a radio firmware image (do not flash burner, DSP, settings or calibration files to 0x000000)."));
+    }
+    if fw.starts_with(b"OCHL") || fw.starts_with(b"CHLS") || fw.starts_with(b"OZCH") || fw.starts_with(b"OZNM") {
+        return Err(format!("{name} is a channel/zone file, not a firmware image."));
+    }
+    if fw.len() < 8 {
+        return Err(format!("{name} is too small to be a firmware image."));
+    }
+    let reset_vec = u32::from_le_bytes(fw[4..8].try_into().unwrap());
+    if !(0x1800_0000..0x1810_0000).contains(&reset_vec) || reset_vec & 1 == 0 {
+        return Err(format!(
+            "{name} does not look like a C62 ARM firmware image (reset vector 0x{reset_vec:08x}; expected Thumb address in 0x18000000..0x18100000)."
+        ));
+    }
+    let stub = j.stub()?;
+    if let Some(m) = lock(&j.sh).manifest.clone() {
+        let md5 = burn::hex(&burn::md5(&fw));
+        if md5 == m.burner.md5.to_lowercase() || md5 == m.dsp.md5.to_lowercase() {
+            return Err(format!("{name} matches the RAM burner or DSP image, not the main firmware."));
+        }
+    }
     flash_images(j, port, &stub, &[(format!("Custom firmware ({name})"), burn::FIRMWARE_ADDR, fw)])
 }
 
 /// Full 4 MB restore. If the backup's calibration differs from this radio's,
-/// ask whether to keep the radio's own (writes around 0x3B0000..0x3BFFFF).
+/// ask on the UI thread whether to keep the radio's own (writes around 0x3B0000..0x3BFFFF).
 fn restore_full(j: &Job, port: &str, path: &Path) -> Result<String, String> {
     let data = read_file(path, |n| n == burn::FULL_SIZE, "a full backup must be exactly 4,194,304 bytes")?;
     let stub = j.stub()?;
@@ -288,30 +364,25 @@ fn restore_full(j: &Job, port: &str, path: &Path) -> Result<String, String> {
     let mut preserve = false;
     if radio_cal != file_cal {
         j.log(&format!("Calibration differs (radio MD5 {radio_cal}, backup MD5 {file_cal})."));
-        let answer = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Factory calibration differs")
-            .set_description(
-                "The calibration in this backup differs from the radio's own: the backup is probably from another C62.\n\n\
-                 Yes: keep this radio's calibration, restore everything else (recommended).\n\
-                 No: overwrite this radio's calibration with the backup's.\n\
-                 Cancel: stop now, nothing is written.",
-            )
-            .set_buttons(rfd::MessageButtons::YesNoCancel)
-            .show();
-        preserve = match answer {
-            rfd::MessageDialogResult::Yes => true,
-            rfd::MessageDialogResult::No => false,
-            _ => return Err("Restore cancelled. Nothing was written.".into()),
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let desc = format!(
+            "The calibration in this backup differs from the radio's own (radio {radio_cal} vs backup {file_cal}): the backup is probably from another C62."
+        );
+        lock(&j.sh).cal_prompt = Some((desc, tx));
+        j.ctx.request_repaint();
+        preserve = match rx.recv().ok().flatten() {
+            Some(true) => true,
+            Some(false) => false,
+            None => return Err("Restore cancelled. Nothing was written.".into()),
         };
     }
-    let mut prog = |d, t| j.progress(d, t);
     if preserve {
         j.log("Keeping this radio's calibration (0x3B0000..0x3BFFFF).");
-        b.write_and_verify(0, &data[..cal], &mut prog)?;
-        b.write_and_verify(cal_end as u32, &data[cal_end..], &mut prog)?;
+        let total = cal + (data.len() - cal_end);
+        b.write_and_verify(0, &data[..cal], &mut |d, _| j.progress(d, total))?;
+        b.write_and_verify(cal_end as u32, &data[cal_end..], &mut |d, _| j.progress(cal + d, total))?;
     } else {
-        b.write_and_verify(0, &data, &mut prog)?;
+        b.write_and_verify(0, &data, &mut |d, t| j.progress(d, t))?;
     }
     Ok("Restore written and verified. Turn the radio off, unplug the cable and turn it on again.".into())
 }
@@ -323,8 +394,14 @@ fn restore_settings(j: &Job, port: &str, path: &Path) -> Result<String, String> 
     if name.starts_with("c62-calibration") {
         return Err("That is a calibration backup, not a settings backup. Pick a c62-settings file.".into());
     }
+    if data.starts_with(b"OCHL") || data.starts_with(b"CHLS") || data.iter().all(|&b| b == 0xFF) || data.iter().all(|&b| b == 0x00) {
+        return Err("That file is empty or a channel list, not a settings backup.".into());
+    }
     let stub = j.stub()?;
     let mut b = j.connect(port, &stub)?;
+    if b.flash_md5(burn::CALIBRATION_ADDR, burn::REGION_SIZE).is_ok_and(|cal| cal == burn::md5(&data)) {
+        return Err("This file matches the radio's factory calibration (0x3B0000), not settings. Refused.".into());
+    }
     b.write_and_verify(burn::SETTINGS_ADDR, &data, &mut |d, t| j.progress(d, t))?;
     Ok("Settings written and verified. Turn the radio off, unplug the cable and turn it on again.".into())
 }
@@ -385,6 +462,9 @@ impl FlashTab {
     pub(crate) fn start(&self, ctx: &egui::Context, title: &str, f: impl FnOnce(&Job) -> Result<String, String> + Send + 'static) {
         {
             let mut s = lock(&self.sh);
+            if s.busy {
+                return;
+            }
             (s.busy, s.done, s.total, s.result) = (true, 0, 0, None);
             s.title = title.to_string();
             s.log.push((Kind::Title, title.to_string()));
@@ -394,7 +474,9 @@ impl FlashTab {
             // A panic must still end the job, or the tab stays busy for good.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&j)))
                 .unwrap_or_else(|_| Err("The job stopped on an internal error. Turn the radio off and try again.".into()));
+            invalidate_backup_cache();
             let mut s = lock(&j.sh);
+            s.cal_prompt = None;
             s.log.push(match &r {
                 Ok(m) => (Kind::Done, m.clone()),
                 Err(e) => (Kind::Failed, e.clone()),
@@ -409,10 +491,40 @@ impl FlashTab {
     /// link holds the port, so nothing can be flashed until it disconnects.
     pub fn ui(&mut self, ui: &mut egui::Ui, port: &str, link_open: bool) {
         let ctx = ui.ctx().clone();
-        let (busy, manifest) = {
+        let (busy, manifest, offline, prompt_desc) = {
             let s = lock(&self.sh);
-            (s.busy, s.manifest.clone())
+            (s.busy, s.manifest.clone(), s.manifest_offline, s.cal_prompt.as_ref().map(|(d, _)| d.clone()))
         };
+        if let Some(desc) = prompt_desc {
+            let mut choice: Option<Option<bool>> = None;
+            egui::Window::new("Factory calibration differs")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(desc);
+                    ui.add_space(8.0);
+                    ui.label("Keep this radio's calibration (recommended) writes 0x000000..0x3AFFFF and 0x3C0000..0x3FFFFF.");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(crate::primary("Keep radio's calibration")).clicked() {
+                            choice = Some(Some(true));
+                        }
+                        if ui.add(crate::danger("Overwrite calibration")).clicked() {
+                            choice = Some(Some(false));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(None);
+                        }
+                    });
+                });
+            if let Some(ans) = choice
+                && let Some((_, tx)) = lock(&self.sh).cal_prompt.take()
+            {
+                let _ = tx.send(ans);
+            }
+        }
         let last_backup = latest_full_backup();
         let backup_ok = self.have_backup || last_backup.is_some();
         // Why the radio jobs are off, if they are
@@ -501,7 +613,8 @@ impl FlashTab {
                 let about = match &manifest {
                     Some(m) => {
                         let date = m.updated.as_ref().map(|d| format!(", updated {d}")).unwrap_or_default();
-                        format!("{} on GitHub{date}. Settings, channels and calibration are kept.", m.version)
+                        let src = if offline { "cached offline" } else { "on GitHub" };
+                        format!("{} {src}{date}. Settings, channels and calibration are kept.", m.version)
                     }
                     None => "Ultra 62 from GitHub. Settings, channels and calibration are kept.".into(),
                 };
@@ -626,7 +739,11 @@ impl FlashTab {
                 if !s.busy && !s.log.is_empty() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Clear").clicked() {
-                            *s = Shared { manifest: s.manifest.take(), ..Default::default() };
+                            *s = Shared {
+                                manifest: s.manifest.take(),
+                                manifest_offline: s.manifest_offline,
+                                ..Default::default()
+                            };
                         }
                     });
                 }

@@ -225,11 +225,25 @@ impl App {
             ui.label(RichText::new("C62 Programmer").size(17.0).strong());
             ui.label(RichText::new("Retevis C62 · Ultra 62").color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = self.flash.busy();
                 if self.link.is_some() {
                     if ui.button("Disconnect").clicked() {
                         self.link = None;
+                        self.link_error.clear();
+                        let ev = pclink::Event::Closed(String::new());
+                        self.settings.on_event(&ev);
+                        self.aprs.on_event(&ev);
+                        self.remote.on_event(&ev);
                     }
-                } else if ui.add_enabled(!self.port.is_empty(), primary("Connect")).clicked() {
+                } else if ui
+                    .add_enabled(!self.port.is_empty() && !busy, primary("Connect"))
+                    .on_disabled_hover_text(if busy {
+                        "Wait for the burn-mode job to finish."
+                    } else {
+                        "Pick the cable's serial port first."
+                    })
+                    .clicked()
+                {
                     match pclink::Link::open(&self.port, ui.ctx().clone()) {
                         Ok(l) => {
                             self.link_error.clear();
@@ -238,9 +252,10 @@ impl App {
                         Err(e) => self.link_error = e,
                     }
                 }
-                // The port stays as picked while connected
-                ui.add_enabled_ui(self.link.is_none(), |ui| {
+                // The port stays as picked while connected or running a burn job
+                ui.add_enabled_ui(self.link.is_none() && !busy, |ui| {
                     let text = if self.port.is_empty() { "no port" } else { self.port.as_str() };
+                    let prev = self.port.clone();
                     let combo = egui::ComboBox::from_id_salt("port").selected_text(text).show_ui(ui, |ui| {
                         for p in &self.ports {
                             ui.selectable_value(&mut self.port, p.clone(), p);
@@ -249,6 +264,9 @@ impl App {
                             ui.label(RichText::new("No serial ports found").color(MUTED));
                         }
                     });
+                    if self.port != prev {
+                        self.link_error.clear();
+                    }
                     if combo.response.clicked() {
                         self.ports = list_ports(); // a fresh list every time it opens
                     }
@@ -298,7 +316,11 @@ impl App {
 impl eframe::App for App {
     /// Runs every frame, also while the window is hidden: the radio's
     /// packets are handled here so APRS keeps gating when minimised.
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.flash.busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.link_error = "Wait for the burn-mode job to finish before closing.".into();
+        }
         let events = self.link.as_ref().map(|l| l.poll()).unwrap_or_default();
         for ev in &events {
             if let pclink::Event::Closed(why) = ev {
@@ -331,7 +353,9 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string("port", self.port.clone());
+        if !self.port.is_empty() {
+            storage.set_string("port", self.port.clone());
+        }
         if let Some(s) = self.channels.saved() {
             storage.set_string("channels", s);
         }

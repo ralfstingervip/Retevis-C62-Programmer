@@ -136,7 +136,11 @@ fn parse_mhz(t: &str) -> Result<u32, String> {
     if !(v > 0.0 && v <= 4294.0) {
         return Err("must be above 0 and at most 4294 MHz".into());
     }
-    Ok((v * 1e6).round() as u32)
+    let hz = (v * 1e6).round() as u32;
+    if hz == 0 {
+        return Err("must be above 0 MHz".into());
+    }
+    Ok(hz)
 }
 
 fn num(t: &str, max: u32) -> Result<u32, String> {
@@ -393,13 +397,13 @@ fn set(ch: &mut Channel, col: Col, t: &str, sites: &Sites) -> Result<(), String>
                     (ch.rxt, ch.txt, ch.tflags, ch.res, ch.extra) = (0, 0, 0, chlist::P25_NO_SITE, 0);
                 }
             } else {
-                (ch.rxt, ch.txt, ch.extra) = (0, 0, 0);
                 let i = sites
                     .iter()
                     .position(|s| s.0.eq_ignore_ascii_case(t.trim()))
                     .or_else(|| lower.strip_prefix("site ").and_then(|n| n.parse().ok()))
                     .filter(|&i| i < sites.len() && i < 255)
                     .ok_or(format!("no P25 site {t:?} in this list"))?;
+                (ch.rxt, ch.txt, ch.extra) = (0, 0, 0);
                 (ch.tflags, ch.res) = (chlist::P25_SITE, i as u8);
                 ch.rx_hz = sites[i].1.first().copied().unwrap_or(ch.rx_hz);
                 ch.tx_hz = ch.rx_hz;
@@ -410,8 +414,8 @@ fn set(ch: &mut Channel, col: Col, t: &str, sites: &Sites) -> Result<(), String>
         Col::YsfTxDg => ch.txt = if empty { 0 } else { num(t, 99)? as u8 + 1 },
         Col::Power => {
             let w: f64 = lower.trim_end_matches('w').trim().replace(',', ".").parse().map_err(|_| "watts: 1, 2.5 or 5".to_string())?;
-            if !(0.0..=25.5).contains(&w) {
-                return Err("watts: 1, 2.5 or 5".into());
+            if !(0.0..=5.0).contains(&w) {
+                return Err("watts: 0.1 to 5.0 W (1, 2.5 or 5)".into());
             }
             ch.power = (w * 10.0).round() as u8;
         }
@@ -474,6 +478,7 @@ fn write_table(rows: &[Vec<String>], delim: char) -> String {
 }
 
 fn parse_table(text: &str, delim: char) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), String::new());
     let (mut quoted, mut chars) = (false, text.chars().peekable());
     while let Some(c) = chars.next() {
@@ -520,14 +525,26 @@ fn to_text(chs: &[Channel], sites: &Sites, delim: char, with_header: bool, zones
     write_table(&rows, delim)
 }
 
-/// The zones as one CSV: Zone, Zone name, Slot, then the channel columns
+/// The zones as one CSV: Zone, Zone name, Slot, then the channel columns.
+/// Named zones with 0 channels get a single row with empty Slot/channel cells
+/// so their names survive a CSV round-trip.
 fn zones_to_csv(z: &Zones) -> String {
     let mut rows = vec![PLACE.iter().map(|s| s.to_string()).chain(header(true)).collect()];
     for (zi, zone) in z.slots.iter().enumerate() {
+        let mut any = false;
         for (si, ch) in zone.iter().enumerate() {
             if let Some(ch) = ch {
+                any = true;
                 rows.push([(zi + 1).to_string(), z.names[zi].clone(), (si + 1).to_string()].into_iter().chain(cells(ch, &[], true)).collect());
             }
+        }
+        if !any && !z.names[zi].is_empty() {
+            rows.push(
+                [(zi + 1).to_string(), z.names[zi].clone(), String::new()]
+                    .into_iter()
+                    .chain(std::iter::repeat_n(String::new(), ncols(true)))
+                    .collect(),
+            );
         }
     }
     write_table(&rows, ',')
@@ -535,8 +552,36 @@ fn zones_to_csv(z: &Zones) -> String {
 
 /// Zones from `zones_to_csv` text (the radio's current zone kept), and the rows not read
 fn zones_from_csv(text: &str, current: u8) -> (Zones, Vec<String>) {
-    let (rows, mut errors) = from_text(text, ',', &[], true);
+    let mut table = parse_table(text, ',');
     let mut z = Zones { current, ..Zones::default() };
+    let mut filtered = Vec::new();
+    // Separate empty-slot zone-name rows before channel parsing
+    if let Some(hdr) = table.first()
+        && hdr.iter().any(|c| c.trim().eq_ignore_ascii_case("RX MHz"))
+    {
+        let zcol = hdr.iter().position(|c| c.trim().eq_ignore_ascii_case("Zone"));
+        let ncol = hdr.iter().position(|c| c.trim().eq_ignore_ascii_case("Zone name"));
+        let scol = hdr.iter().position(|c| c.trim().eq_ignore_ascii_case("Slot"));
+        let rxcol = hdr.iter().position(|c| c.trim().eq_ignore_ascii_case("RX MHz"));
+        filtered.push(table.remove(0));
+        for row in table {
+            let slot_empty = scol.and_then(|i| row.get(i)).is_none_or(|s| s.trim().is_empty());
+            let rx_empty = rxcol.and_then(|i| row.get(i)).is_none_or(|s| s.trim().is_empty());
+            if slot_empty && rx_empty
+                && let Some(Ok(zi @ 1..=zones::ZONES)) = zcol.and_then(|i| row.get(i)).map(|s| s.trim().parse::<usize>())
+                && let Some(zn) = ncol.and_then(|i| row.get(i))
+                && !zn.trim().is_empty()
+            {
+                z.names[zi - 1] = zone_name(zn);
+                continue;
+            }
+            filtered.push(row);
+        }
+    } else {
+        filtered = table;
+    }
+    let text_for_channels = write_table(&filtered, ',');
+    let (rows, mut errors) = from_text(&text_for_channels, ',', &[], true);
     for (ch, [zone, zname, slot]) in rows {
         match (zone.trim().parse::<usize>(), slot.trim().parse::<usize>()) {
             (Ok(zi @ 1..=zones::ZONES), Ok(si @ 1..=zones::SLOTS)) => {
@@ -660,14 +705,14 @@ impl ChannelsTab {
         }
     }
 
-    /// The working list for the saved state
+    /// The working list for the saved state (an emptied one too, or the old one comes back)
     pub fn saved(&self) -> Option<String> {
         use base64::Engine;
         let img = self.list.compile().ok()?;
         Some(base64::engine::general_purpose::STANDARD.encode(img))
     }
 
-    /// The working zones for the saved state
+    /// The working zones for the saved state (emptied ones too, or the old ones come back)
     pub fn saved_zones(&self) -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(self.zones.build())
@@ -700,8 +745,11 @@ impl ChannelsTab {
             Ok(z) => {
                 self.zones = z;
                 self.zsource = source.to_string();
-                self.sel.clear();
-                self.reshaped();
+                if self.zones_view {
+                    self.sel.clear();
+                    self.anchor = 0;
+                    self.reshaped();
+                }
                 self.say(crate::OK, format!("Loaded {} channels in 20 zones from {source}.", self.zones_used()));
             }
             Err(e) => self.say(crate::WARN, format!("{source}: {e}.")),
@@ -726,6 +774,7 @@ impl ChannelsTab {
                 self.zones = z;
                 self.zsource = name.clone();
                 self.sel.clear();
+                self.anchor = 0;
                 self.reshaped();
                 self.report(&format!("Loaded {} channels from {name}", self.zones_used()), &errors);
             }
@@ -812,8 +861,11 @@ impl ChannelsTab {
             Ok(list) => {
                 self.list = list;
                 self.source = source.to_string();
-                self.sel.clear();
-                self.reshaped();
+                if !self.zones_view {
+                    self.sel.clear();
+                    self.anchor = 0;
+                    self.reshaped();
+                }
                 self.say(crate::OK, format!("Loaded {} channels from {source}.", self.list.channels.len()));
             }
             Err(e) => self.say(crate::ERR, format!("{source}: {e}.")),
@@ -835,9 +887,13 @@ impl ChannelsTab {
             Err(e) => self.say(crate::ERR, format!("Could not read {}: {e}", path.display())),
             Ok(b) if is_csv(&path) => {
                 let (rows, errors) = from_text(&String::from_utf8_lossy(&b), ',', &self.list.sites, false);
+                if rows.is_empty() && !errors.is_empty() {
+                    return self.report(&format!("{name} holds no readable channels; the table is unchanged"), &errors);
+                }
                 self.list.channels = rows.into_iter().map(|r| r.0).collect();
                 self.source = name.clone();
                 self.sel.clear();
+                self.anchor = 0;
                 self.reshaped();
                 self.report(&format!("Loaded {} channels from {name}", self.list.channels.len()), &errors);
             }
@@ -886,6 +942,9 @@ impl ChannelsTab {
         } else {
             self.sel.iter().map(|&i| self.list.channels[i].clone()).collect()
         };
+        if rows.is_empty() {
+            return self.say(crate::WARN, "No used slots in the selection to copy.");
+        }
         ctx.copy_text(to_text(&rows, &self.list.sites, '\t', false, z));
         self.say(crate::OK, format!("Copied {} rows. They paste into Excel or back into either table.", rows.len()));
     }
@@ -893,19 +952,40 @@ impl ChannelsTab {
     fn paste(&mut self, text: &str) {
         let (rows, errors) = from_text(text, '\t', &self.list.sites, self.zones_view);
         let chs: Vec<Channel> = rows.into_iter().map(|r| r.0).collect();
-        if chs.is_empty() && errors.is_empty() {
+        if chs.is_empty() {
+            if !errors.is_empty() {
+                self.report("Nothing pasted", &errors);
+            }
             return;
         }
         if self.zones_view {
             // Over the slots from the first selected one (else the first empty one)
             let slots = &mut self.zones.slots[self.zone];
-            let at = self.sel.first().copied().or(slots.iter().position(|s| s.is_none())).unwrap_or(0);
+            let Some(at) = self.sel.first().copied().or_else(|| slots.iter().position(|s| s.is_none())) else {
+                return self.say(crate::WARN, "This zone is full (all 100 slots used). Select a slot first to overwrite it.");
+            };
             let n = chs.len().min(zones::SLOTS - at);
+            let occupied = slots[at..at + n].iter().filter(|s| s.is_some()).count();
+            if occupied > 0 {
+                let ok = rfd::MessageDialog::new()
+                    .set_title("Overwrite zone slots")
+                    .set_description(format!(
+                        "Pasting {n} row(s) from slot {} will overwrite {occupied} existing channel(s). Continue?",
+                        at + 1
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+                if !ok {
+                    return;
+                }
+            }
             let lost = chs.len() - n;
             for (i, ch) in chs.into_iter().take(n).enumerate() {
                 slots[at + i] = Some(ch);
             }
             self.sel = (at..at + n).collect();
+            self.anchor = at;
             self.reshaped();
             let more = if lost > 0 { format!(" ({lost} did not fit: slot 100 is the last)") } else { String::new() };
             return self.report(&format!("Pasted {n} rows from slot {}{more}", at + 1), &errors);
@@ -914,6 +994,7 @@ impl ChannelsTab {
         let n = chs.len();
         self.list.channels.splice(at..at, chs);
         self.sel = (at..at + n).collect();
+        self.anchor = at;
         self.reshaped();
         self.report(&format!("Pasted {n} rows"), &errors);
     }
@@ -1003,7 +1084,6 @@ impl ChannelsTab {
 
         let busy = jobs.busy();
         let backup_ok = self.have_backup || crate::flash::latest_full_backup().is_some();
-        let image = self.list.compile();
         let no_radio = if busy {
             Some("Wait for the running job to finish.")
         } else if link_open {
@@ -1013,14 +1093,6 @@ impl ChannelsTab {
         } else {
             None
         };
-        let no_save = if !self.bad.is_empty() {
-            Some("Fix the red cells first.")
-        } else {
-            image.as_ref().err().map(|e| e.as_str())
-        };
-        let no_write = no_radio
-            .or(no_save)
-            .or((!backup_ok).then_some("Locked until a full 4 MB backup exists (Flash & Backup tab)."));
         let p = port.to_string();
 
         // The job box, once this tab ran a job (its Clear button hides it)
@@ -1042,6 +1114,7 @@ impl ChannelsTab {
                 if ui.selectable_label(self.zones_view == z, label).on_hover_text(tip).clicked() && self.zones_view != z {
                     self.zones_view = z;
                     self.sel.clear();
+                    self.anchor = 0;
                     self.reshaped();
                     self.msg = None;
                 }
@@ -1050,6 +1123,16 @@ impl ChannelsTab {
         if self.zones_view {
             return self.zones_ui(ui, &ctx, no_radio, backup_ok, port, jobs);
         }
+
+        let image = self.list.compile();
+        let no_save = if !self.bad.is_empty() {
+            Some("Fix the red cells first.")
+        } else {
+            image.as_ref().err().map(|e| e.as_str())
+        };
+        let no_write = no_radio
+            .or(no_save)
+            .or((!backup_ok).then_some("Locked until a full 4 MB backup exists (Flash & Backup tab)."));
 
         crate::card(ui, "", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1060,7 +1143,12 @@ impl ChannelsTab {
                 if ui.add_enabled(no_save.is_none(), egui::Button::new("Save .bin…")).on_disabled_hover_text(no_save.unwrap_or_default()).clicked() {
                     self.save_file(false);
                 }
-                if ui.button("Export CSV…").on_hover_text("All rows, with a header row. Opens in Excel.").clicked() {
+                if ui
+                    .add_enabled(self.bad.is_empty(), egui::Button::new("Export CSV…"))
+                    .on_hover_text("All rows, with a header row. Opens in Excel.")
+                    .on_disabled_hover_text("Fix the red cells first.")
+                    .clicked()
+                {
                     self.save_file(true);
                 }
                 ui.separator();
@@ -1081,10 +1169,24 @@ impl ChannelsTab {
                     )
                     .on_disabled_hover_text(no_write.unwrap_or_default());
                 if let (true, Ok(mut img)) = (r.clicked(), image.clone()) {
-                    img.resize(chlist::SIZE, 0xFF); // no older list's tail may survive behind it
-                    let (p, n) = (port.to_string(), self.list.channels.len());
-                    jobs.start(&ctx, "Write channel list", move |j| write_job(j, &p, chlist::ADDR, &img, &format!("{n} channels")));
-                    self.ran_job = true;
+                    let n = self.list.channels.len();
+                    let desc = if n == 0 {
+                        "This channel list is EMPTY (0 channels). Writing it will erase the radio's channel list at 0x2C0000. Continue?".to_string()
+                    } else {
+                        format!("Write these {n} channels over the radio's channel list (0x2C0000)?")
+                    };
+                    let ok = rfd::MessageDialog::new()
+                        .set_title("Write channel list")
+                        .set_description(desc)
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show()
+                        == rfd::MessageDialogResult::Yes;
+                    if ok {
+                        img.resize(chlist::SIZE, 0xFF); // no older list's tail may survive behind it
+                        let p = port.to_string();
+                        jobs.start(&ctx, "Write channel list", move |j| write_job(j, &p, chlist::ADDR, &img, &format!("{n} channels")));
+                        self.ran_job = true;
+                    }
                 }
                 if !backup_ok {
                     ui.checkbox(&mut self.have_backup, "I have a full backup elsewhere");
@@ -1139,10 +1241,20 @@ impl ChannelsTab {
                 if ui.button("Open file…").on_hover_text("A zones .bin (192 KB), a 4 MB full backup, or a zones CSV.").clicked() {
                     self.open_zones();
                 }
-                if ui.button("Save .bin…").on_hover_text("The 192 KB zone memory, as written to the radio.").clicked() {
+                if ui
+                    .add_enabled(self.bad.is_empty(), egui::Button::new("Save .bin…"))
+                    .on_hover_text("The 192 KB zone memory, as written to the radio.")
+                    .on_disabled_hover_text("Fix the red cells first.")
+                    .clicked()
+                {
                     self.save_zones(false);
                 }
-                if ui.button("Export CSV…").on_hover_text("Every used slot of every zone, with Zone, Zone name and Slot columns.").clicked() {
+                if ui
+                    .add_enabled(self.bad.is_empty(), egui::Button::new("Export CSV…"))
+                    .on_hover_text("Every used slot of every zone, with Zone, Zone name and Slot columns.")
+                    .on_disabled_hover_text("Fix the red cells first.")
+                    .clicked()
+                {
                     self.save_zones(true);
                 }
                 ui.separator();
@@ -1201,6 +1313,7 @@ impl ChannelsTab {
                 if zone != self.zone {
                     self.zone = zone;
                     self.sel.clear();
+                    self.anchor = 0;
                     self.reshaped();
                 }
                 ui.label("Name");
@@ -1255,7 +1368,7 @@ impl ChannelsTab {
         }
         let n = if self.zones_view { zones::SLOTS } else { self.list.channels.len() };
         let out = egui::ScrollArea::both()
-            .id_salt("ch_table")
+            .id_salt(("ch_table", self.zones_view, self.zone))
             .auto_shrink(false)
             .show_rows(ui, ROW_H, n, |ui, rows| {
                 let mut left = 0.0;
@@ -1352,7 +1465,7 @@ impl ChannelsTab {
             if is_choice(col) {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 let mut picked = None;
-                egui::ComboBox::from_id_salt(("ch_combo", r, ci))
+                egui::ComboBox::from_id_salt(("ch_combo", zones, self.zone, r, ci))
                     .width(inner.width())
                     .truncate()
                     .height(320.0)
@@ -1365,15 +1478,13 @@ impl ChannelsTab {
                         }
                     });
                 if let Some(o) = picked {
-                    if col == Col::Mode {
-                        self.bad.retain(|k, _| k.0 != r);
-                    }
                     let _ = set(ch, col, &o, &sites);
+                    self.bad.retain(|&(br, bc), _| br != r || (col != Col::Mode && applies(ch, COLS[bc].0, zones)));
                 }
                 continue;
             }
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)));
-            let id = Id::unique(("ch_cell", r, ci));
+            let id = Id::unique(("ch_cell", zones, self.zone, r, ci));
             let focused = ui.memory(|m| m.has_focus(id));
             let mut text = match (&self.edit, self.bad.get(&(r, ci))) {
                 (Some((er, ec, t)), _) if focused && (*er, *ec) == (r, ci) => t.clone(),
@@ -1494,4 +1605,25 @@ fn rows_as_text_round_trip() {
     let (back, errors) = zones_from_csv(csv, 0);
     let a = back.slots[0][0].as_ref().unwrap();
     assert_eq!((a.name.as_str(), a.power, errors.len()), ("A", 0, 1));
+
+    // UTF-8 BOM from Excel does not break Channel List or Zones CSV import
+    let bom_csv = format!("\u{FEFF}{}", zones_to_csv(&z));
+    let (back_bom, errors_bom) = zones_from_csv(&bom_csv, z.current);
+    assert!(errors_bom.is_empty(), "{errors_bom:?}");
+    assert_eq!(back_bom, z);
+
+    // Emptied tables are saved as empty, so the old ones do not come back at the next start
+    let tab = ChannelsTab::new(None, None);
+    let mut full = ChannelsTab::new(None, None);
+    full.zones = z.clone();
+    assert_ne!(full.saved_zones(), tab.saved_zones());
+    let again = ChannelsTab::new(tab.saved(), Some(tab.saved_zones()));
+    assert!(tab.saved().is_some() && again.zones == Zones::default() && again.list.channels.is_empty());
+
+    // Empty named zone survives CSV round-trip
+    let mut z_named = z.clone();
+    z_named.names[5] = "EmptyNamed".into();
+    let (back_named, errors_named) = zones_from_csv(&zones_to_csv(&z_named), z_named.current);
+    assert!(errors_named.is_empty(), "{errors_named:?}");
+    assert_eq!(back_named.names[5], "EmptyNamed");
 }

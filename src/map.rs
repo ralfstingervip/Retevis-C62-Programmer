@@ -67,7 +67,9 @@ impl Map {
     }
 
     pub fn centre(&mut self, lat: f64, lon: f64, zoom: u8) {
-        self.centre = to_world(lat, lon);
+        if lat.is_finite() && lon.is_finite() {
+            self.centre = to_world(lat, lon);
+        }
         self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     }
 
@@ -113,7 +115,7 @@ impl Map {
             self.centre.0 = (self.centre.0 - f64::from(d.x) / s).clamp(0.0, 1.0);
             self.centre.1 = (self.centre.1 - f64::from(d.y) / s).clamp(0.0, 1.0);
         }
-        if ui.rect_contains_pointer(rect) {
+        if resp.hovered() {
             // The wheel zooms the map; taking it here keeps the page around it
             // from scrolling (the page's ScrollArea reads it after this).
             self.wheel += ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta).y);
@@ -138,8 +140,9 @@ impl Map {
         let (ox, oy) = ((self.centre.0 * scale * ppp).round() / ppp, (self.centre.1 * scale * ppp).round() / ppp);
         let c = rect.center();
         let to_screen = |wx: f64, wy: f64| pos2(c.x + (wx * scale - ox) as f32, c.y + (wy * scale - oy) as f32);
-        let clicked = resp.clicked().then(|| resp.interact_pointer_pos()).flatten().map(|p| {
-            from_world((ox + f64::from(p.x - c.x)) / scale, (oy + f64::from(p.y - c.y)) / scale)
+        let clicked = resp.clicked().then(|| resp.interact_pointer_pos()).flatten().and_then(|p| {
+            let (wx, wy) = ((ox + f64::from(p.x - c.x)) / scale, (oy + f64::from(p.y - c.y)) / scale);
+            ((0.0..=1.0).contains(&wx) && (0.0..=1.0).contains(&wy)).then(|| from_world(wx, wy))
         });
 
         let painter = ui.painter_at(rect);
@@ -214,7 +217,7 @@ impl Map {
         // + and − in the top left corner
         for (i, (text, step)) in [("+", 1), ("−", -1)].into_iter().enumerate() {
             let r = Rect::from_min_size(rect.left_top() + vec2(8.0, 8.0 + 32.0 * i as f32), Vec2::splat(28.0));
-            let b = ui.interact(r, resp.id.with(i), Sense::click());
+            let b = ui.interact(r, resp.id.with(i), Sense::click_and_drag());
             let fill = if b.hovered() { Color32::from_rgb(62, 69, 84) } else { Color32::from_rgb(30, 33, 40) };
             painter.rect(r, 6.0, fill, Stroke::new(1.0, Color32::from_rgb(70, 78, 94)), StrokeKind::Inside);
             painter.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), Color32::WHITE);
@@ -240,8 +243,13 @@ impl Map {
 /// Latitude, longitude to Web Mercator world units: 0..1 eastward from 180° W,
 /// 0..1 southward from 85.05° N.
 fn to_world(lat: f64, lon: f64) -> (f64, f64) {
-    let lat = lat.clamp(-85.05113, 85.05113).to_radians();
-    ((lon + 180.0) / 360.0, (1.0 - lat.tan().asinh() / PI) / 2.0)
+    if !lat.is_finite() || !lon.is_finite() {
+        return (0.5, 0.5);
+    }
+    let lat = lat.clamp(-85.05112878, 85.05112878).to_radians();
+    let x = ((lon.clamp(-180.0, 180.0) + 180.0) / 360.0).clamp(0.0, 1.0);
+    let y = ((1.0 - lat.tan().asinh() / PI) / 2.0).clamp(0.0, 1.0);
+    (x, y)
 }
 
 fn from_world(x: f64, y: f64) -> (f64, f64) {
@@ -272,8 +280,12 @@ fn start(ctx: egui::Context) -> (Sender<Vec<Key>>, Receiver<(Key, Option<ColorIm
                     Err(_) => return,
                 }
             }
-            if let Some(w) = want_rx.try_iter().last() {
-                want = w;
+            loop {
+                match want_rx.try_recv() {
+                    Ok(w) => want = w,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
             }
             if want.is_empty() {
                 continue;
@@ -305,6 +317,11 @@ fn load(agent: &ureq::Agent, (z, x, y): Key) -> Option<ColorImage> {
 }
 
 fn decode(png: &[u8]) -> Option<ColorImage> {
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return None;
+    }
     let i = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.to_rgba8();
     Some(ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw()))
 }
