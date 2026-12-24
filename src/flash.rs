@@ -351,8 +351,8 @@ fn flash_local(j: &Job, port: &str, path: &Path) -> Result<String, String> {
     flash_images(j, port, &stub, &[(format!("Custom firmware ({name})"), burn::FIRMWARE_ADDR, fw)])
 }
 
-/// Full 4 MB restore. If the backup's calibration differs from this radio's,
-/// ask on the UI thread whether to keep the radio's own (writes around 0x3B0000..0x3BFFFF).
+/// Full 4 MB restore. The calibration (0x3B0000..0x3BFFFF) is written around when
+/// the radio already holds the same; if it differs, the UI thread asks which to keep.
 fn restore_full(j: &Job, port: &str, path: &Path) -> Result<String, String> {
     let data = read_file(path, |n| n == burn::FULL_SIZE, "a full backup must be exactly 4,194,304 bytes")?;
     let stub = j.stub()?;
@@ -361,8 +361,10 @@ fn restore_full(j: &Job, port: &str, path: &Path) -> Result<String, String> {
     let (cal, cal_end) = (burn::CALIBRATION_ADDR as usize, burn::CALIBRATION_ADDR as usize + burn::REGION_SIZE);
     let radio_cal = burn::hex(&b.flash_md5(burn::CALIBRATION_ADDR, burn::REGION_SIZE)?);
     let file_cal = burn::hex(&burn::md5(&data[cal..cal_end]));
-    let mut preserve = false;
-    if radio_cal != file_cal {
+    let preserve = if radio_cal == file_cal {
+        j.log("The radio's calibration is the same as the backup's: 0x3B0000..0x3BFFFF is left as it is, not written.");
+        true
+    } else {
         j.log(&format!("Calibration differs (radio MD5 {radio_cal}, backup MD5 {file_cal})."));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let desc = format!(
@@ -370,14 +372,13 @@ fn restore_full(j: &Job, port: &str, path: &Path) -> Result<String, String> {
         );
         lock(&j.sh).cal_prompt = Some((desc, tx));
         j.ctx.request_repaint();
-        preserve = match rx.recv().ok().flatten() {
-            Some(true) => true,
-            Some(false) => false,
-            None => return Err("Restore cancelled. Nothing was written.".into()),
-        };
-    }
+        let keep = rx.recv().ok().flatten().ok_or("Restore cancelled. Nothing was written.")?;
+        if keep {
+            j.log("Keeping this radio's calibration (0x3B0000..0x3BFFFF).");
+        }
+        keep
+    };
     if preserve {
-        j.log("Keeping this radio's calibration (0x3B0000..0x3BFFFF).");
         let total = cal + (data.len() - cal_end);
         b.write_and_verify(0, &data[..cal], &mut |d, _| j.progress(d, total))?;
         b.write_and_verify(cal_end as u32, &data[cal_end..], &mut |d, _| j.progress(cal + d, total))?;
@@ -391,15 +392,16 @@ fn restore_settings(j: &Job, port: &str, path: &Path) -> Result<String, String> 
     let data = read_file(path, |n| n == burn::REGION_SIZE, "a settings backup must be exactly 65,536 bytes")?;
     // Calibration backups are 64 KB too: never let one land on the settings.
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    if name.starts_with("c62-calibration") {
+    if name.contains("calibrat") {
         return Err("That is a calibration backup, not a settings backup. Pick a c62-settings file.".into());
     }
-    if data.starts_with(b"OCHL") || data.starts_with(b"CHLS") || data.iter().all(|&b| b == 0xFF) || data.iter().all(|&b| b == 0x00) {
-        return Err("That file is empty or a channel list, not a settings backup.".into());
+    let other = [b"OCHL", b"CHLS", b"OZCH", b"OZNM"].iter().any(|m| data.starts_with(*m));
+    if other || data.iter().all(|&b| b == 0xFF) || data.iter().all(|&b| b == 0x00) {
+        return Err("That file is empty, a channel list or a zones file, not a settings backup.".into());
     }
     let stub = j.stub()?;
     let mut b = j.connect(port, &stub)?;
-    if b.flash_md5(burn::CALIBRATION_ADDR, burn::REGION_SIZE).is_ok_and(|cal| cal == burn::md5(&data)) {
+    if b.flash_md5(burn::CALIBRATION_ADDR, burn::REGION_SIZE)? == burn::md5(&data) {
         return Err("This file matches the radio's factory calibration (0x3B0000), not settings. Refused.".into());
     }
     b.write_and_verify(burn::SETTINGS_ADDR, &data, &mut |d, t| j.progress(d, t))?;

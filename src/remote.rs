@@ -351,9 +351,9 @@ const DIGITS: [(&str, &str); 12] = [
 ];
 /// The keys on the radio's side: key name, label, hint
 const SIDE: [(&str, &str, &str); 3] = [
-    ("p1", "P1", "Side key P1 (torch)"),
-    ("p2", "P2", "Side key P2 (replay)"),
-    ("side", "Side", "Side key (monitor)"),
+    ("p1", "P1", "Side key P1: torch; long press: monitor while held. Can be changed on the radio in Settings > Radio"),
+    ("p2", "P2", "Side key P2: zone scan (band scan in VFO mode); long press: replay. Can be changed on the radio in Settings > Radio"),
+    ("side", "Side", "Side key: the function menu while held"),
 ];
 
 /// Status fields the firmware documents (pclink_c62.c), in the order shown
@@ -380,6 +380,25 @@ fn mhz(hz: &str) -> String {
         s.pop();
     }
     s + " MHz"
+}
+
+/// The status packet's mode letter in words. FM is AM in the airband
+/// (openrtx/include/core/airband.h).
+fn mode_name(s: &Fields) -> &str {
+    match s.get("m").map_or("?", String::as_str) {
+        "F" if s.get("f").and_then(|f| f.parse().ok()).is_some_and(|f: u32| (108_000_000..137_000_000).contains(&f)) => "AM",
+        "F" => "FM",
+        "D" => "DMR",
+        "M" => "M17",
+        "T" => "TETRA",
+        "N" => "NXDN",
+        "P" => "P25",
+        "Y" => "YSF",
+        "S" => "D-STAR",
+        " " => "APRS",
+        "G" => "PAGER",
+        m => m,
+    }
 }
 
 /// A documented field's value with its unit
@@ -682,24 +701,11 @@ impl RemoteTab {
             }
             let get = |k: &str| s.get(k).map(String::as_str);
             ui.horizontal(|ui| {
-                let mode = match get("m").unwrap_or("?") {
-                    "F" => "FM",
-                    "D" => "DMR",
-                    "M" => "M17",
-                    "T" => "TETRA",
-                    "N" => "NXDN",
-                    "P" => "P25",
-                    "Y" => "YSF",
-                    "S" => "D-STAR",
-                    " " => "APRS",
-                    "G" => "PAGER",
-                    m => m,
-                };
                 egui::Frame::new()
                     .fill(Color32::from_rgb(40, 68, 122))
                     .corner_radius(4)
                     .inner_margin(egui::Margin::symmetric(8, 1))
-                    .show(ui, |ui| ui.label(RichText::new(mode).strong().color(Color32::WHITE)));
+                    .show(ui, |ui| ui.label(RichText::new(mode_name(s)).strong().color(Color32::WHITE)));
                 let (colour, text) = if get("tx") == Some("1") {
                     (crate::ERR, "Transmitting")
                 } else if get("rx") == Some("1") || get("call") == Some("1") {
@@ -720,7 +726,10 @@ impl RemoteTab {
                 (Some(cn), None) => format!("Channel {cn}"),
                 _ => name.to_string(),
             };
-            ui.label(RichText::new(line).color(MUTED));
+            // APRS and the pager have a frequency of their own, no channel
+            if !matches!(get("m"), Some(" " | "G")) {
+                ui.label(RichText::new(line).color(MUTED));
+            }
             if let Some(r) = get("r").and_then(|r| r.parse::<f32>().ok()) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Signal").color(MUTED));
@@ -837,5 +846,13 @@ mod tests {
         assert_eq!(get("TX tone"), Some("off"));
         assert_eq!(get("Uptime"), Some("1 h 02 min"));
         assert_eq!(other, [("zz".to_string(), "7".to_string())]);
+
+        let mode = |m, hz| mode_name(&f(&[("m", m), ("f", hz)])).to_string();
+        assert_eq!(mode("F", "107999999"), "FM");
+        assert_eq!(mode("F", "108000000"), "AM");
+        assert_eq!(mode("F", "136999999"), "AM");
+        assert_eq!(mode("F", "137000000"), "FM");
+        assert_eq!(mode("D", "120000000"), "DMR");
+        assert_eq!(mode(" ", "144800000"), "APRS");
     }
 }

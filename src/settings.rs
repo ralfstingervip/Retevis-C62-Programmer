@@ -87,7 +87,7 @@ const GROUPS: &[(&str, &[Item])] = &[
         ("acmt", "Comment", "Beacon message \"Custom comment\"; up to 15 characters", Text(15)),
     ]),
     ("M17", &[
-        ("can", "CAN", "0-15: the M17 channel in use, else the VFO's. Reads show the VFO's", Num(0, 15)),
+        ("can", "CAN", "0-15: the current channel's while the radio is in M17 mode, else the VFO's", Num(0, 15)),
         ("canrx", "Check CAN on receive", "", Check),
         ("meta", "Meta text", "Up to 52 characters", Text(52)),
         ("m17save", "Save M17 calls", "", Check),

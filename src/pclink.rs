@@ -211,7 +211,8 @@ fn run(
 /// Between one "@k" press ending and the next starting
 const KEY_GAP_MS: u64 = 60;
 const MAGIC: [u8; 4] = [0xDA, 0xA5, 0xBE, 0xC3];
-const MAX_PAYLOAD: usize = 900;
+/// INFO_MAX and SETTINGS_MAX in pclink_c62.c (900 before v2.5.0)
+const MAX_PAYLOAD: usize = 1280;
 const MAX_LOG_LINE: usize = 4096;
 
 /// Splits the byte stream: below 0x80 debug text, from 0x80 up packets
@@ -283,11 +284,6 @@ impl Demux {
             return;
         }
         self.wire.push(b);
-        // A new magic mid-packet (bytes lost): start over on it
-        if self.wire.ends_with(&MAGIC) {
-            self.start();
-            return;
-        }
         self.acc |= u32::from(b & 0x7F) << self.bits;
         self.bits += 7;
         while self.bits >= 8 {
@@ -317,7 +313,9 @@ impl Demux {
         }
     }
 
-    /// A bad packet: look for a magic again in what it was made of
+    /// A bad packet: look for a magic again in what it was made of. Only here:
+    /// a good payload can hold the magic's bytes too. Each magic is tried once,
+    /// and a replay is shorter than the one it is nested in, so this ends soon.
     fn resync(&mut self, out: &mut Vec<Event>) {
         let replay = std::mem::take(&mut self.wire);
         self.hunt();
@@ -408,6 +406,30 @@ mod tests {
         assert!(matches!(&evs[0], Event::Log(l) if l == "hello radio"));
         assert!(matches!(&evs[1], Event::Status(f) if f["m"] == "F" && f["f"] == "145500000"));
         assert!(matches!(&evs[2], Event::Settings(f) if f["bri"] == "60" && f["call"] == "MYCALL"));
+
+        // The longest payload, and one whose wire bytes hold the magic
+        let long = format!("bri={}", "9".repeat(MAX_PAYLOAD - 4));
+        let magic = wire(2, b"x=1\xDA\x92\x6F\x08");
+        assert_eq!(magic[4 + 8..][..4], MAGIC);
+        let good = [wire(4, long.as_bytes()), magic.clone()].concat();
+        let is_good = |evs: &[Event]| {
+            matches!(evs, [Event::Settings(s), Event::Status(x)]
+                if s["bri"].len() == MAX_PAYLOAD - 4 && x["x"] == "1\u{DA}\u{92}o\u{8}")
+        };
+        assert!(is_good(&Demux::default().feed(&good)));
+        // Cut short, or with a bad bit: the good ones after it still come
+        for n in 5..magic.len() {
+            let evs = Demux::default().feed(&[&magic[..n], &good].concat());
+            assert!(is_good(&evs), "cut at {n}: {evs:?}");
+        }
+        let mut bad = magic;
+        bad[16] ^= 0x01;
+        assert!(is_good(&Demux::default().feed(&[&bad[..], &good].concat())));
+        // The worst case, headers of long packets back to back: replays nested in
+        // replays, and the good ones are found once the last header's length is in
+        let header = &wire(2, &[0; MAX_PAYLOAD])[..9];
+        let evs = Demux::default().feed(&[header.repeat(2000), good, vec![0x80; 1500]].concat());
+        assert!(is_good(&evs), "{evs:?}");
 
         assert_eq!(line_bytes("@s x\0y\r\né\t\x01\x7F\n"), b"\n@s xy\n");
         assert_eq!(line_bytes("@x AB+/=~"), b"\n@x AB+/=~\n");

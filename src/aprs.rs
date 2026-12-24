@@ -67,6 +67,8 @@ const PATHS: [&str; 5] = ["WIDE1-1", "WIDE1-1,WIDE2-1", "WIDE2-1", "ARISS", ""];
 const COMMENT_MAX: usize = 15;
 /// A value sent with `@s` beats the radio's for this long; then `@g`, and the radio's wins.
 const HOLD: Duration = Duration::from_secs(2);
+/// The longest the radio is on the air with one frame (TX_MAX_MS in OpMode_APRS.cpp)
+const KEYED_MAX: Duration = Duration::from_secs(4);
 /// A queued frame the radio has not keyed in this long was dropped
 /// (OpMode_APRS.cpp CSMA_GIVEUP_MS is 30 s; the info comes once a second).
 const ON_AIR: Duration = Duration::from_secs(35);
@@ -822,7 +824,7 @@ impl AprsTab {
     fn busy_note(&self) -> String {
         let Some((low, limit)) = self.busy() else { return String::new() };
         let fix = match squelch_over(low) {
-            Some(s) => format!("Squelch {s} or more clears it (button on the Radio card)"),
+            Some(s) => format!("Squelch {s} or more clears it for the next send (button on the Radio card; it drops a frame still waiting)"),
             None => "No squelch setting is above that".into(),
         };
         format!(". The radio reads {low} dBm on the channel and transmits only at {limit} dBm or below, the level of its squelch setting. {fix}")
@@ -853,6 +855,13 @@ impl AprsTab {
     fn tx_log(&mut self, text: String, state: &str, colour: Color32) {
         self.last_send = (state.into(), colour);
         self.log("TX", text);
+    }
+
+    /// A setting was just sent while a frame waited in the radio: since v2.5.0 that drops the frame
+    fn dropped_by(&mut self, what: &str) {
+        if std::mem::take(&mut self.owed) > 0 {
+            self.tx_log(format!("radio: the waiting frame is dropped by the {what} change, NOT transmitted. Send it again"), "NOT transmitted: a setting was changed", ERR);
+        }
     }
 
     /// Home (my position), if set.
@@ -1062,8 +1071,12 @@ impl AprsTab {
     /// (its UART is polled and can drop characters).
     pub fn tick(&mut self, link: Option<&Link>) {
         self.poll_is();
-        // Station changes go to the radio once their editor is let go (on Connect if not connected)
-        let ready: Vec<_> = self.edits.iter().filter(|e| e.1.is_none() && Some(e.0) != self.busy).map(|e| e.0).collect();
+        // Station changes go to the radio once their editor is let go (on Connect if not connected),
+        // and not while it has a frame to transmit: since v2.5.0 a changed setting drops that frame,
+        // also on the air (`atx` rises when it is keyed, `owed_at` with it)
+        let sending = self.pending.is_some() || self.owed > 0 || self.owed_at.elapsed() < KEYED_MAX;
+        let ready: Vec<_> =
+            self.edits.iter().filter(|e| !sending && e.1.is_none() && Some(e.0) != self.busy).map(|e| e.0).collect();
         for g in ready {
             self.push(link, g);
         }
@@ -1112,7 +1125,9 @@ impl AprsTab {
                 self.radio_send(link, p.frame, p.tries);
             }
         }
+        // A frame right behind a setting could be dropped by it: it waits HOLD
         if self.pending.is_none()
+            && self.edits.iter().all(|e| e.1.is_none())
             && let Some(f) = self.queue.pop_front()
         {
             self.radio_send(link, f, 0);
@@ -1123,8 +1138,8 @@ impl AprsTab {
             // Dropped frames are not in the info packet: this is a deduction from atx
             let text = "radio: no transmit seen for 35 s, so probably NOT transmitted: no clear channel for 30 s \
                         (a signal above the squelch level; a higher squelch setting raises that level), \
-                        or transmit is disabled. The radio's screen says \"Ch busy - dropped\" when it drops a frame";
-            self.tx_log(format!("{text}{}", self.busy_note()), "probably NOT transmitted: channel busy", ERR);
+                        a setting was changed while it waited, or transmit is disabled. The radio's screen says \"Ch busy - dropped\" when it drops a frame";
+            self.tx_log(format!("{text}{}", self.busy_note()), "probably NOT transmitted (see the log)", ERR);
         }
         // A change the radio had time to take: ask, and its answer wins
         let n = self.edits.len();
@@ -1452,6 +1467,7 @@ impl AprsTab {
                     if Some(hz) != radio {
                         link.send(&format!("@s af {hz}"));
                         self.af_sent = Some((hz, Instant::now()));
+                        self.dropped_by("frequency");
                     }
                     self.af_text = None;
                 }
@@ -1481,7 +1497,8 @@ impl AprsTab {
                 };
                 crate::pill(ui, colour, text);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let hint = "The radio listens on its APRS frequency. It transmits only when you press Send.";
+                    let hint = "The radio listens on its APRS frequency. It transmits when you press Send, and by itself \
+                                to acknowledge messages to you and if Auto beacon is on (Settings tab)";
                     if on == Some("1") {
                         if ui.button("Turn off").clicked() {
                             link.send("@A 0");
@@ -1512,11 +1529,13 @@ impl AprsTab {
                         ui.add(egui::Label::new(RichText::new(text).color(WARN)).wrap());
                         if let Some(s) = squelch_over(low) {
                             let hint = "The radio takes its Squelch setting as the busy level. It is the FM squelch too: \
-                                        weaker FM signals will no longer open it. It can be changed back on the Settings tab";
+                                        weaker FM signals will no longer open it. It can be changed back on the Settings tab. \
+                                        A frame still waiting is dropped: send it again";
                             if ui.button(format!("Set squelch to {s}")).on_hover_text(hint).clicked() {
                                 link.send(&format!("@s sql {s}"));
                                 self.sql = Some(s);
                                 link.send("@g");
+                                self.dropped_by("squelch");
                             }
                         }
                     });

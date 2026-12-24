@@ -3,6 +3,27 @@
 Where the project stands, so the next session can pick it up. Update at the end
 of every session. The spec and rules are in `CLAUDE.md`.
 
+## Status (2026-12-24, session 12)
+
+**Ultra 62 v2.6.0 support, app v0.4.0.** Done from the firmware's own diff v2.4.0..v2.6.0 (`cd5aff26..HEAD`)
+by two Opus 5.6 agents and an independent review. `cargo test`: 13 passed, 1 ignored (the manifest test,
+run separately). **Not run on a radio.** No settings key was added in v2.5.0 / v2.6.0 (P1 / P2 actions and
+the Pager still have none on the PC link).
+
+- **PC link**: packets up to 1280 bytes (v2.5.0 raised it; anything over 900 was dropped, e.g. a long TETRA
+  info packet). A magic inside a packet no longer restarts it; a bad one is replayed, as in `pclink.js`.
+- **APRS**: since v2.5.0 **any `@s` makes the radio drop an APRS frame that waits or is on the air**
+  (`newCfg` in `OpMode_APRS.cpp`). So Station edits wait until no frame is pending, queued or up to 4 s keyed,
+  and a send waits 2 s behind a Station edit. "Set squelch" and the frequency box send at once and say the
+  waiting frame is dropped. The Settings tab does not hold: a change there can still drop a frame.
+- **Airband** (108-137 MHz, AM in FM mode, receive only): RX there makes a channel RX only and simplex; amber
+  when TX is allowed (the radio skips such a channel) or the mode is not FM. Remote view says AM.
+- **Super62 lists**: warned about while in the table and before Write (mode 6, or a TGFM block after DMRC).
+  A list saved as .bin from the app loses the TGFM sign.
+- **Zones**: out-of-range stored values become the default, as `memch_read()`.
+- **Full restore** no longer rewrites the calibration sector when it is already the same.
+- Remote view: P1 / P2 / Side hints as the firmware's defaults; no channel line in APRS / Pager mode.
+
 ## Status (2026-12-23, session 11)
 
 Committed session 10 after a read-through of the whole diff. One regression in it fixed: an emptied
@@ -227,6 +248,10 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
   (980x740 and 760x520, a port-less link and made-up events); the Symbol and Path
   lists were not opened in that check.
 
+### Release v0.4.0 (2026-12-24, session 12)
+
+- The session 12 changes for Ultra 62 v2.6.0 and the session 10-11 audit fixes, built as for v0.1.0 (see below).
+
 ### Release v0.3.0 (2026-12-15, session 9)
 
 - The session 9 changes (Channel Zones, scan resume / speed) for Ultra 62 v2.4.0, built as for
@@ -331,6 +356,9 @@ The owner reported: the APRS tab's settings do not reach the radio's settings, a
 
 ## Hardware steps still open
 
+000. **Session 12** (radio on v2.6.0): Connect and Remote view in TETRA with a full cell; an airband channel written
+   to a zone and heard; APRS: change the symbol while a frame waits, the frame still goes out whole and the
+   symbol follows; "Set squelch" with a frame waiting; full restore of the radio's own backup.
 00. **Session 9**: on firmware with zones, Zones Read from radio (after the radio migrated M1-M200),
    edit, Write, power-cycle, see the zones and names on the radio; a zone saved on the radio then
    Read again (bank 1 wins); `assets/zones_test.bin` written and shown right; Settings scan resume / speed.

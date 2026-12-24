@@ -12,11 +12,16 @@ One window, five tabs, one programming cable:
 
 ## Firmware
 
-Version 0.3.0 is made for **Ultra 62 v2.4.0**
-([release](https://github.com/ralfstingervip/Retevis-C62-Ultra62/releases/tag/ultra62-v2.4.0)).
-**Flash v2.4.0 before you write zones.** Zones live at flash 0x380000; on older firmware
-that space holds saved calls, and writing zones there overwrites them. Scan Resume and
-Scan Speed also need v2.4.0.
+Version 0.4.0 is made for **Ultra 62 v2.6.0**
+([release](https://github.com/ralfstingervip/Retevis-C62-Ultra62/releases/tag/ultra62-v2.6.0)).
+**On v2.4.0 or v2.5.0, update the radio:** in memory mode it can overwrite saved channels.
+Channels already overwritten do not come back; check your zones.
+
+**Never write zones to firmware older than v2.4.0.** Zones live at flash 0x380000; older
+firmware keeps saved calls there, and writing zones overwrites them.
+
+Channel lists made for the Super62 firmware do not work on Ultra 62: they can load without
+an error but show the wrong mode or talkgroup. The app warns when it recognises one.
 
 ## Build and run
 
@@ -41,7 +46,8 @@ Run it from the project folder: downloaded firmware goes to `firmware/`, radio b
 - **Settings, APRS and Remote view** work with the radio switched on normally:
   pick the port, press **Connect**.
 - The app transmits only when you press a send button, with your callsign.
-  You need an amateur radio licence to transmit.
+  You need an amateur radio licence to transmit. In APRS mode the radio also acknowledges
+  messages by itself, and sends beacons if Auto beacon is on.
 - The **APRS** map (switch **Log** / **Map** above the log) shows stations the radio
   hears and, once connected to APRS-IS, those within 50 km of home. **Set home**, then
   a click on the map, sets your position. Map data © OpenStreetMap contributors; the

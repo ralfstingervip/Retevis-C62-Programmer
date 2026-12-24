@@ -99,6 +99,10 @@ pub struct List {
     dmr: Option<(u16, Vec<u8>, Vec<u8>)>,
     /// The whole P25X block
     p25: Option<Vec<u8>>,
+    /// The channels came from a list made for the Super62 firmware: their mode
+    /// or talkgroup can be wrong. `compile` drops that list's own blocks, so
+    /// the sign is only in the image it was read from.
+    pub super62: bool,
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -203,6 +207,8 @@ impl List {
             }
         }
 
+        // Mode 6 is P25 in Super62 and never a channel here; a TGFM block is always after its DMRC
+        list.super62 = list.channels.iter().any(|ch| ch.mode == 6);
         let mut ext = align4(size);
         if let Some(dsize) = ext_block(d, ext, b"DMRC", 2)? {
             let (n, nk) = (rd16(d, ext + 6), rd16(d, ext + 16));
@@ -220,6 +226,7 @@ impl List {
             }
             list.dmr = Some((n as u16, d[contacts..keys].to_vec(), d[names..ext + dsize].to_vec()));
             ext += align4(dsize);
+            list.super62 |= d.get(ext..ext + 4) == Some(b"TGFM");
         }
         if let Some(psize) = ext_block(d, ext, b"P25X", 1)? {
             let p = &d[ext..ext + psize];
@@ -383,6 +390,15 @@ mod tests {
         assert_eq!(again.channels[1].name, "Renamed");
         assert_eq!(again.channels, list.channels);
         assert_eq!(again.others(), list.others());
+
+        // A Super62 list: a TGFM block after DMRC (over the P25X block here), or a mode 6 channel
+        assert!(!again.super62);
+        let mut other = FIXTURE.to_vec();
+        let p25x = other.windows(4).position(|w| w == b"P25X").unwrap();
+        other[p25x..p25x + 4].copy_from_slice(b"TGFM");
+        assert!(List::parse(&other).unwrap().super62);
+        list.channels[1].mode = 6;
+        assert!(List::parse(&list.compile().unwrap()).unwrap().super62);
 
         // Truncated DMRC header (4..19 bytes) must error, not silently drop contacts
         let mut trunc = FIXTURE.to_vec();

@@ -48,7 +48,7 @@ enum Col {
 const COLS: [(Col, &str, f32, &str); 23] = [
     (Col::Name, "Name", 130.0, "Plain ASCII; the main screen shows 12 characters."),
     (Col::Mode, "Mode", 86.0, "Changing the mode sets that mode's defaults, as the radio's channel editor does."),
-    (Col::Rx, "RX MHz", 92.0, "Receive frequency in MHz."),
+    (Col::Rx, "RX MHz", 92.0, "Receive frequency in MHz. 108 to 137 MHz is the airband (AM, in FM mode): the channel becomes RX only."),
     (Col::Tx, "TX MHz", 92.0, "Transmit frequency in MHz; empty = same as RX."),
     (Col::Bw, "Bandwidth", 92.0, "FM channel width."),
     (Col::TxOk, "TX", 92.0, "Allowed, or RX only (the radio will not transmit on this channel)."),
@@ -103,6 +103,11 @@ fn is_site(ch: &Channel) -> bool {
 /// Modes that can transmit (the browser editor's TX_CAPABLE_MODES)
 fn can_tx(ch: &Channel) -> bool {
     matches!(ch.mode, FM | DMR | P25 | YSF | DSTAR | NXDN) && !is_site(ch)
+}
+
+/// The airband (firmware v2.6.0, `core/airband.h`): AM in FM mode, never transmitted in
+fn airband(hz: u32) -> bool {
+    (108_000_000..137_000_000).contains(&hz)
 }
 
 /// Does the column mean anything for this row's mode? `zones`: a zone slot.
@@ -291,7 +296,10 @@ fn set(ch: &mut Channel, col: Col, t: &str, sites: &Sites) -> Result<(), String>
         }
         Col::Rx => {
             let hz = parse_mhz(t)?;
-            if ch.tx_hz == ch.rx_hz {
+            if airband(hz) && !airband(ch.rx_hz) {
+                ch.flags |= chlist::RX_ONLY; // as the radio's channel editor saves it
+                ch.tx_hz = hz;
+            } else if ch.tx_hz == ch.rx_hz {
                 ch.tx_hz = hz; // a simplex channel stays simplex
             }
             ch.rx_hz = hz;
@@ -432,7 +440,14 @@ fn warning(ch: &Channel, col: Col) -> Option<&'static str> {
     let in_band = |hz: u32| (137_000_000..=174_000_000).contains(&hz) || (400_000_000..=480_000_000).contains(&hz);
     match col {
         Col::Name if ch.name.len() > 12 => Some("The main screen shows 12 characters; a zone slot keeps 15."),
-        Col::Rx if !in_band(ch.rx_hz) => Some("Outside the C62's bands (137-174 / 400-480 MHz)."),
+        Col::Rx if airband(ch.rx_hz) => (ch.mode != FM).then_some("The airband (108-137 MHz, AM) is received in FM mode only."),
+        Col::Rx if !in_band(ch.rx_hz) => Some("Outside the C62's bands (108-137 AM / 137-174 / 400-480 MHz)."),
+        Col::TxOk if ch.flags & chlist::RX_ONLY == 0 && (airband(ch.rx_hz) || airband(ch.tx_hz)) => {
+            Some("The radio skips this channel unless TX is \"RX only\": it never transmits in the airband (108-137 MHz).")
+        }
+        Col::Tx if airband(ch.tx_hz) => {
+            (ch.flags & chlist::RX_ONLY == 0).then_some("The radio skips this channel unless TX is \"RX only\": it never transmits in the airband (108-137 MHz).")
+        }
         Col::Tx if !in_band(ch.tx_hz) => Some("Outside the C62's bands (137-174 / 400-480 MHz)."),
         _ => None,
     }
@@ -652,6 +667,8 @@ fn from_text(text: &str, delim: char, sites: &Sites, zones: bool) -> (Vec<(Chann
 
 // ---- The tab ----
 
+const SUPER62: &str = "This list was made for the Super62 firmware. Channels can show the wrong mode or talkgroup: check every one before writing.";
+
 pub struct ChannelsTab {
     list: List,
     /// Where the list came from
@@ -684,7 +701,11 @@ fn unbase64(s: Option<String>) -> Option<Vec<u8>> {
 impl ChannelsTab {
     /// `saved` / `zsaved`: the working list and zones from the last run (base64 images)
     pub fn new(saved: Option<String>, zsaved: Option<String>) -> Self {
-        let list = unbase64(saved).and_then(|b| List::parse(&b).ok());
+        let list = unbase64(saved).and_then(|b| {
+            let mut l = List::parse(&b).ok()?;
+            l.super62 |= b.ends_with(b"TGFM"); // see `saved`
+            Some(l)
+        });
         let zones = unbase64(zsaved).and_then(|b| Zones::parse(&b).ok());
         Self {
             zones_view: false,
@@ -708,7 +729,10 @@ impl ChannelsTab {
     /// The working list for the saved state (an emptied one too, or the old one comes back)
     pub fn saved(&self) -> Option<String> {
         use base64::Engine;
-        let img = self.list.compile().ok()?;
+        let mut img = self.list.compile().ok()?;
+        if self.list.super62 {
+            img.extend(b"TGFM"); // keeps the warning; an image itself ends in a NUL
+        }
         Some(base64::engine::general_purpose::STANDARD.encode(img))
     }
 
@@ -891,6 +915,7 @@ impl ChannelsTab {
                     return self.report(&format!("{name} holds no readable channels; the table is unchanged"), &errors);
                 }
                 self.list.channels = rows.into_iter().map(|r| r.0).collect();
+                self.list.super62 = false;
                 self.source = name.clone();
                 self.sel.clear();
                 self.anchor = 0;
@@ -1040,6 +1065,7 @@ impl ChannelsTab {
                 for &i in sel.iter().rev() {
                     chs.remove(i);
                 }
+                self.list.super62 &= !chs.is_empty();
                 self.sel.clear();
             }
             4 => {
@@ -1173,7 +1199,8 @@ impl ChannelsTab {
                     let desc = if n == 0 {
                         "This channel list is EMPTY (0 channels). Writing it will erase the radio's channel list at 0x2C0000. Continue?".to_string()
                     } else {
-                        format!("Write these {n} channels over the radio's channel list (0x2C0000)?")
+                        let warn = if self.list.super62 { format!("{SUPER62}\n\n") } else { String::new() };
+                        format!("{warn}Write these {n} channels over the radio's channel list (0x2C0000)?")
                     };
                     let ok = rfd::MessageDialog::new()
                         .set_title("Write channel list")
@@ -1218,6 +1245,10 @@ impl ChannelsTab {
                 }
                 ui.add(egui::Label::new(RichText::new(about).color(if image.is_ok() { crate::MUTED } else { crate::ERR })).wrap());
             });
+            // Its own line, for as long as the list is in the table: messages come and go
+            if self.list.super62 {
+                ui.label(RichText::new(SUPER62).color(crate::WARN));
+            }
             if let Some((colour, text)) = &self.msg {
                 ui.label(RichText::new(text).color(*colour));
             }
@@ -1462,14 +1493,19 @@ impl ChannelsTab {
             }
             let inner = cell.shrink2(vec2(2.0, 1.0));
             let value = get(ch, col, &sites);
+            let warn = warning(ch, col);
             if is_choice(col) {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 let mut picked = None;
-                egui::ComboBox::from_id_salt(("ch_combo", zones, self.zone, r, ci))
+                let mut selected = RichText::new(&value);
+                if warn.is_some() {
+                    selected = selected.color(crate::WARN);
+                }
+                let combo = egui::ComboBox::from_id_salt(("ch_combo", zones, self.zone, r, ci))
                     .width(inner.width())
                     .truncate()
                     .height(320.0)
-                    .selected_text(value.clone())
+                    .selected_text(selected)
                     .show_ui(&mut child, |ui| {
                         for o in choices(col, &sites).unwrap_or_default() {
                             if ui.selectable_label(o == value, o.as_str()).clicked() {
@@ -1477,6 +1513,9 @@ impl ChannelsTab {
                             }
                         }
                     });
+                if let Some(w) = warn {
+                    combo.response.on_hover_text(w);
+                }
                 if let Some(o) = picked {
                     let _ = set(ch, col, &o, &sites);
                     self.bad.retain(|&(br, bc), _| br != r || (col != Col::Mode && applies(ch, COLS[bc].0, zones)));
@@ -1492,7 +1531,6 @@ impl ChannelsTab {
                 _ => value,
             };
             let bad = self.bad.get(&(r, ci)).map(|b| b.1.clone());
-            let warn = warning(ch, col);
             let colour = match (&bad, warn) {
                 (Some(_), _) => crate::ERR,
                 (_, Some(_)) => crate::WARN,
@@ -1595,6 +1633,19 @@ fn rows_as_text_round_trip() {
     assert_eq!((chs.len(), chs[0].mode, chs[0].rx_hz, chs[0].name.as_str()), (1, DMR, 439_125_000, "X"));
     assert_eq!(errors, vec!["Line 3: RX MHz is empty"]);
 
+    // Airband: moving in makes the channel RX only and simplex; later cells of a row still win
+    let mut air = new_channel(1);
+    air.tx_hz = 147_120_000;
+    set(&mut air, Col::Rx, "118.008333", &[]).unwrap();
+    assert_eq!((air.rx_hz, air.tx_hz, air.flags), (118_008_333, 118_008_333, chlist::RX_ONLY));
+    assert!([Col::Rx, Col::Tx, Col::TxOk].iter().all(|&c| warning(&air, c).is_none()));
+    let mut odd = Channel { tx_hz: 145_000_000, flags: 0, ..air.clone() };
+    let csv = to_text(&[air.clone(), odd.clone()], &[], ',', true, false);
+    assert_eq!(firsts(from_text(&csv, ',', &[], false).0), vec![air, odd.clone()]);
+    assert!(warning(&odd, Col::TxOk).is_some());
+    odd.mode = DMR;
+    assert!(warning(&odd, Col::Rx).is_some());
+
     // Zones: every mode, power and CAN survive the zones CSV
     let z = Zones::parse(include_bytes!("../assets/zones_test.bin")).unwrap();
     let (back, errors) = zones_from_csv(&zones_to_csv(&z), z.current);
@@ -1619,6 +1670,10 @@ fn rows_as_text_round_trip() {
     assert_ne!(full.saved_zones(), tab.saved_zones());
     let again = ChannelsTab::new(tab.saved(), Some(tab.saved_zones()));
     assert!(tab.saved().is_some() && again.zones == Zones::default() && again.list.channels.is_empty());
+
+    // A Super62 list keeps its warning over a restart
+    full.list.super62 = true;
+    assert!(ChannelsTab::new(full.saved(), None).list.super62 && !again.list.super62);
 
     // Empty named zone survives CSV round-trip
     let mut z_named = z.clone();

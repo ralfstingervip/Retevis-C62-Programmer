@@ -79,7 +79,8 @@ fn sector(out: &mut [u8], magic: &[u8], id: [u8; 4], seq: u32, body: &[u8]) {
     out[16..16 + body.len()].copy_from_slice(body);
 }
 
-/// `memch_read()`, into the channel list's field meanings
+/// `memch_read()`, into the channel list's field meanings. Values out of
+/// range become the default, as the radio reads them.
 fn decode(r: &[u8]) -> Option<Channel> {
     let f = r[24];
     if f & USED == 0 {
@@ -104,7 +105,7 @@ fn decode(r: &[u8]) -> Option<Channel> {
         res: 0,
         extra: 0,
         key: None,
-        power: r[27],
+        power: r[27].min(50),
     };
     match mode {
         FM => {
@@ -119,7 +120,7 @@ fn decode(r: &[u8]) -> Option<Channel> {
         DMR => {
             (ch.rxt, ch.txt, ch.tflags) = (t1, t2, m3);
             let (mut cc_set, private, mut ts_set) = (on(RX_TONE), on(TX_TONE), on(RX_DCS));
-            if !cc_set && !private && !ts_set && m2 != 0 {
+            if !cc_set && !private && !ts_set && (1..=2).contains(&m2) {
                 (cc_set, ts_set) = (true, true); // an old record
             }
             ch.res = if cc_set { (m1 & 0x0F) + 1 } else { 0 }
@@ -130,9 +131,11 @@ fn decode(r: &[u8]) -> Option<Channel> {
                 ch.extra = (m1 >> 4) + 1;
             }
         }
-        NXDN => (ch.rxt, ch.txt, ch.tflags, ch.res, ch.extra) = (m1, m2, m3, t1, t2),
+        NXDN => (ch.rxt, ch.txt, ch.tflags, ch.res, ch.extra) = (if m1 <= 64 { m1 } else { 0 }, m2, m3, t1, t2),
         P25 => {
-            (ch.rxt, ch.txt) = (m1, m2);
+            if u16::from_le_bytes([m1, m2]) <= 4096 {
+                (ch.rxt, ch.txt) = (m1, m2); // NAC + 1, else any
+            }
             ch.tflags = m3 & !(chlist::P25_SITE | chlist::P25_TXTG); // no sites in a zone
             if t1 | t2 != 0 {
                 ch.tflags |= chlist::P25_TXTG;
@@ -141,7 +144,7 @@ fn decode(r: &[u8]) -> Option<Channel> {
                 ch.res = chlist::P25_NO_SITE;
             }
         }
-        YSF => (ch.rxt, ch.txt) = (m1, m2),
+        YSF => (ch.rxt, ch.txt) = (if m1 <= 99 { m1 } else { 0 }, if m2 <= 100 { m2 } else { 0 }),
         M17 => ch.rxt = m1,
         _ => {}
     }
@@ -336,5 +339,17 @@ mod tests {
         let crc = crc32(&d[z1..z1 + SLOTS * REC]);
         d[z1 - 4..z1].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(Zones::parse(&d).unwrap().build(), d);
+
+        // Stored values out of range become the default; the highest ones are kept
+        let stored = |mode: u8, m1: u8, m2: u8| {
+            let mut r = [0u8; REC];
+            (r[24], r[27], r[28], r[29], r[30]) = (USED, 200, mode, m1, m2);
+            let ch = decode(&r).unwrap();
+            assert_eq!(ch.power, 50);
+            (ch.rxt, ch.txt)
+        };
+        assert_eq!((stored(NXDN, 65, 0), stored(NXDN, 64, 0)), ((0, 0), (64, 0)));
+        assert_eq!((stored(P25, 0x01, 0x10), stored(P25, 0x00, 0x10)), ((0, 0), (0x00, 0x10)));
+        assert_eq!((stored(YSF, 100, 101), stored(YSF, 99, 100)), ((0, 0), (99, 100)));
     }
 }
